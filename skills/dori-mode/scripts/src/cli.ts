@@ -1,5 +1,10 @@
 #!/usr/bin/env bun
-import { parseArgs } from "node:util";
+import { dirname, join } from "node:path";
+
+import { bootCheck } from "./boot.ts";
+import { cliOptions } from "./cli-options.ts";
+import { USAGE } from "./cli-usage.ts";
+import { every } from "./cli-loop.ts";
 
 import { loadConfig } from "./config.ts";
 import { deadPaneTick, newDeadPaneState } from "./dead-panes.ts";
@@ -17,49 +22,14 @@ import { fetchHttp, MessengerError, UnsafeMessageError } from "./messenger/http.
 import { Slack } from "./messenger/slack.ts";
 import { pollSlackInbound } from "./messenger/slack-inbound.ts";
 import { ThreadLedger } from "./messenger/thread-ledger.ts";
-import { slackPresence } from "./messenger/slack-presence.ts";
 import { Telegram } from "./messenger/telegram.ts";
-import { Discord, discordPresence } from "./messenger/discord.ts";
-import { realTimers } from "./messenger/typing.ts";
+import { Discord } from "./messenger/discord.ts";
+import { runPresence } from "./cli-presence.ts";
 import { transcribe, TranscriptionError } from "./messenger/voice.ts";
 import { ack, AckError, obligationsTick, recordHandled, track } from "./ack.ts";
 import { leadSessionFile, leadStateOf, leadWatchTick } from "./lead-watch.ts";
 
-const USAGE = `dori <command> [options]
 
-  launch <key> --title T --brief FILE --done "merged o/r#N; closed o/r#M" [--thread REF] [--model M] [--cwd DIR]
-  adopt  <key> --pane ID --title T --brief FILE --done "..." [--thread REF]
-  sync   [--write]                     registry vs live panes; read-only unless --write
-  claim-done [<key>] --evidence TEXT  key defaults to the lane registered for $HERDR_PANE_ID
-  object-done <key> --reason TEXT [--reason TEXT ...]
-  close  <key> [--note TEXT]           close now (Done signals must read back live)
-  pause  <key> [--note TEXT]           the owner said wait: goal paused (read back), running turn stopped, no nudges; exit 3 if unconfirmed
-  resume <key> [--note TEXT]           undo pause: goal resumed (read back), lane back to its earlier status
-  watch                                long-running: emits LANE_* lines every 30 s
-  freshness [--loop MIN] [--once] [--no-nudge] [--lane KEY]
-                                       nudge silent lanes (--no-nudge: print NO-NUDGE proposals, send nothing),
-                                       post their last report via hooks.threadReply; DORI_NUDGE_AFTER_MIN overrides
-                                       nudgeAfterMin only together with --lane
-  dead-panes [--loop MIN]              print DEAD_PANE <id> for stopped agent panes
-  guard [--loop MIN]                   host load, memory, disk and pane-count alerts
-  heavy <label> -- <command ...>       run a heavy command when a slot is free and load is low
-  can-launch                           exit 0 if the host has room for a new lane, else print why and exit 4
-  send <slack|telegram|discord> --to TARGET --text TEXT [--thread ID] [--edit ID]
-                                       post or edit a message (tokens from DORI_SLACK_TOKEN, DORI_TELEGRAM_TOKEN, DORI_DISCORD_TOKEN)
-  presence <slack|discord>             keep the account shown as online until stopped
-  transcribe <audio-file>              run hooks.transcribe and print the text
-  inbound slack [--loop MIN]           print INBOUND lines: unread thread replies (threads view), replies in threads
-                                       the Dori posted in (any helper), DMs and channels with unread mentions
-  track <channel> <messageId> [--source NAME] [--text T]
-                                       register a received Discord message (owner message, or an external card with
-                                       --source) as an obligation; puts the hourglass on it (features.hourglass)
-  ack <channel> <messageId>            the lead's read receipt: hourglass off, eyes on, ack recorded
-  handled <channel> <messageId> [--lane KEY ...] [--reply] [--note T]
-                                       link what handled a tracked message; closes its obligation
-  obligations [--loop MIN] [--once]    print UNACKED (ackTimeoutSec) / UNHANDLED (handledTimeoutMin), once per message
-  lead-watch [--loop MIN] [--once] [--session-file FILE]
-                                       print LEAD_PAUSED / LEAD_UNREAD from the lead session file and run hooks.leadAlert;
-                                       leadWatch.autoResume types /resume, leadWatch.restartProposeMin proposes a restart`;
 
 const die = (message: string, code = 1): never => {
   console.error(message);
@@ -70,24 +40,7 @@ const config = await loadConfig();
 const deps: FlowDeps = { run, clock: realClock, registry: new Registry(config.stateDir), config };
 const [command = "", ...rest] = process.argv.slice(2);
 
-const flags = parseArgs({
-  args: rest,
-  allowPositionals: true,
-  strict: false,
-  options: {
-    title: { type: "string" }, brief: { type: "string" }, done: { type: "string" }, thread: { type: "string" },
-    model: { type: "string" }, cwd: { type: "string" }, pane: { type: "string" }, evidence: { type: "string" },
-    reason: { type: "string", multiple: true }, note: { type: "string" }, write: { type: "boolean" }, loop: { type: "string" },
-    once: { type: "boolean" }, "no-nudge": { type: "boolean" }, lane: { type: "string", multiple: true },
-    to: { type: "string" }, text: { type: "string" }, edit: { type: "string" },
-    source: { type: "string" }, reply: { type: "boolean" }, "session-file": { type: "string" },
-  },
-});
-const opt = (name: string): string | undefined => {
-  const raw = flags.values[name];
-  const v = Array.isArray(raw) ? raw.at(-1) : raw;
-  return typeof v === "string" ? v.trim() : undefined;
-};
+const { flags, opt } = cliOptions(rest);
 const discordReactions = (): Discord | undefined => {
   const token = process.env.DORI_DISCORD_TOKEN;
   return token ? new Discord(fetchHttp, realClock, token) : undefined;
@@ -108,13 +61,6 @@ const lane = async (k: string | undefined) => {
   return found;
 };
 
-const every = async (minutes: number, tick: () => Promise<void>): Promise<void> => {
-  for (;;) {
-    await tick().catch((e: unknown) => console.log(`WARN ${e instanceof Error ? e.message : String(e)}`.slice(0, 300)));
-    if (minutes <= 0) return;
-    await Bun.sleep(minutes * 60_000);
-  }
-};
 
 try {
   switch (command) {
@@ -122,12 +68,19 @@ try {
       const r = await launchLane(deps, { key: key ?? "", title: need("title"), brief: need("brief"), done: need("done"), thread: opt("thread"), model: opt("model"), cwd: opt("cwd") });
       console.log(`LAUNCHED ${r.lane.key} pane=${r.lane.pane} tab=${r.lane.tab ?? "?"}`);
       console.log(r.startup);
-      process.exit(r.startup.startsWith("STARTUP_OK") ? 0 : 3);
+      process.exit(/^(STARTUP_OK|STARTUP_DONE)\b/.test(r.startup) ? 0 : 3);
     }
     case "adopt": {
       const l = await adoptLane(deps, { key: key ?? "", title: need("title"), brief: need("brief"), done: need("done"), thread: opt("thread"), pane: need("pane") });
       console.log(`ADOPTED ${l.key} pane=${l.pane} thread=${l.thread}`);
       break;
+    }
+    // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/boot.ts; reimplemented by dip-con.
+    case "boot": {
+      const monitorDirs = [process.env.PI_SESSION_DIR, process.env.PI_SESSION_FILE ? dirname(process.env.PI_SESSION_FILE) : undefined].filter((p): p is string => Boolean(p)).map((p) => join(p, "extensions", "terminal"));
+      const result = await bootCheck({ ...deps, monitorDirs });
+      for (const line of result.lines) console.log(line);
+      process.exit(result.exitCode);
     }
     case "sync": {
       const r = await syncRegistry(deps, Boolean(flags.values.write));
@@ -234,29 +187,9 @@ try {
       } else die(`unknown platform ${platform}`);
       break;
     }
-    case "presence": {
-      if (key === "slack") {
-        const auth = { token: process.env.DORI_SLACK_TOKEN ?? die("DORI_SLACK_TOKEN is not set"), cookie: process.env.DORI_SLACK_COOKIE ?? die("DORI_SLACK_COOKIE is not set (user-token presence needs the d cookie)") };
-        const p = slackPresence(new Slack(fetchHttp, realClock, auth), (url, headers) => {
-          const options: Bun.WebSocketOptions = { headers: { ...headers } };
-          const ws = new WebSocket(url, options);
-          return { isOpen: () => ws.readyState === WebSocket.OPEN, send: (f) => ws.send(f), close: () => ws.close() };
-        }, auth);
-        console.log("PRESENCE_READY slack");
-        await every(1, async () => console.log(`PRESENCE slack ${await p.hold()}`));
-      } else if (key === "discord") {
-        const token = process.env.DORI_DISCORD_TOKEN ?? die("DORI_DISCORD_TOKEN is not set");
-        discordPresence(() => {
-          const ws = new WebSocket("wss://gateway.discord.gg/?v=10&encoding=json");
-          let handler: (d: string) => void = () => {};
-          ws.addEventListener("message", (e) => handler(String(e.data)));
-          return { send: (d) => ws.send(d), close: () => ws.close(), onMessage: (cb) => { handler = cb; } };
-        }, token, realTimers);
-        console.log("PRESENCE_READY discord");
-        await new Promise(() => {});
-      } else die("presence needs slack or discord");
+    case "presence":
+      await runPresence(key, die);
       break;
-    }
     case "inbound": {
       if (key !== "slack") die("inbound supports slack");
       const auth = { token: process.env.DORI_SLACK_TOKEN ?? die("DORI_SLACK_TOKEN is not set"), cookie: process.env.DORI_SLACK_COOKIE };

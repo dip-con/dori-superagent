@@ -188,11 +188,36 @@ export class Registry {
     await this.update(lane.key, () => lane);
   }
 
+  private files(): string[] {
+    try {
+      return readdirSync(this.dir).filter((f) => f.endsWith(".json"));
+    } catch (e) {
+      if (e instanceof Error && "code" in e && e.code === "ENOENT") return [];
+      throw e;
+    }
+  }
+
   async list(): Promise<Lane[]> {
-    mkdirSync(this.dir, { recursive: true });
     const lanes: Lane[] = [];
-    for (const f of readdirSync(this.dir)) if (f.endsWith(".json")) lanes.push((await Bun.file(join(this.dir, f)).json()) as Lane);
+    for (const f of this.files()) lanes.push((await Bun.file(join(this.dir, f)).json()) as Lane);
     return lanes;
+  }
+
+  // Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/registry.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Scan fork records through the existing reader without creating the lanes directory.
+  async scan(): Promise<{ lanes: Lane[]; unreadable: string[] }> {
+    const lanes: Lane[] = [];
+    const unreadable: string[] = [];
+    for (const f of this.files()) {
+      try {
+        const lane = await this.read(f.slice(0, -5));
+        if (lane && typeof lane.key === "string") lanes.push(lane);
+        else unreadable.push(join(this.dir, f));
+      } catch (e) {
+        if (!(e instanceof Error)) throw e;
+        unreadable.push(join(this.dir, f));
+      }
+    }
+    return { lanes, unreadable };
   }
 
   async open(): Promise<Lane[]> {

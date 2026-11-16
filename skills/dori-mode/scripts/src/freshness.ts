@@ -1,9 +1,10 @@
 import { fill } from "./config.ts";
 import type { FlowDeps } from "./done-flow.ts";
+import { launchScreen } from "./launch-finished.ts";
 import { checkPausedLane } from "./pause.ts";
-import { readScreen, sendVerified } from "./panes.ts";
+import { sendVerified } from "./panes.ts";
 import { type Lane, statusOf } from "./registry.ts";
-import { laneSessionReport } from "./session-reports.ts";
+import { compactionFailed, laneSessionProgress } from "./session-reports.ts";
 
 export const lastReportLine = (screen: string, key: string): string | null => {
   const grammar = new RegExp(`\\[REPORT\\] ${key.replace(/[.]/g, "\\.")} \\| (milestone|blocker|question|done) \\| (?!<what)\\S`);
@@ -31,7 +32,7 @@ export const scrubForThread = (line: string, home: string): string =>
     .replace(/`/g, "'")
     .trim();
 
-export type SweepAct = { readonly kind: "nudged" | "no-nudge" | "posted" | "no-report" | "pending-report" | "stale-report" | "working-while-paused"; readonly lane: string; readonly detail: string };
+export type SweepAct = { readonly kind: "nudged" | "no-nudge" | "posted" | "no-report" | "pending-report" | "stale-report" | "working-while-paused" | "stalled"; readonly lane: string; readonly detail: string };
 
 /** noNudge: report a due nudge as a NO-NUDGE line instead of sending it (redesign S9: the supervisor nudge policy sends).
  *  only: restrict the sweep to one lane key. */
@@ -56,6 +57,16 @@ export const freshnessTick = async (deps: FlowDeps, home: string, opts: Freshnes
     if (opts.only && lane.key !== opts.only) continue;
     const heard = lastHeard(lane);
     const silentMin = Math.round((now - heard) / 60_000);
+    // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/reports.ts; reimplemented by dip-con.
+    // Check activity before either sending or proposing a nudge. A file report still avoids a screen read when no nudge is due.
+    const progress = deps.config.features.sessionReports ? await laneSessionProgress(deps.run, deps.config.sessionsDir, lane) : null;
+    const nudgeDue = silentMin >= deps.config.nudgeAfterMin && (lane.lastNudgeAt ?? 0) < heard;
+    const screen = !progress?.report || nudgeDue || compactionFailed(progress.activity) ? await launchScreen(deps, lane, 200) : "";
+    if (screen === null) continue;
+    if (compactionFailed(`${progress?.activity ?? ""}\n${screen}`)) {
+      acts.push({ kind: "stalled", lane: lane.key, detail: "compaction failed; no nudge sent or proposed" });
+      continue;
+    }
     let current = lane;
     if (silentMin >= deps.config.nudgeAfterMin && (current.lastNudgeAt ?? 0) < heard && opts.noNudge) {
       // One NO-NUDGE line per silence episode (kept in its own field; lastFreshnessNote belongs to the report hold).
@@ -73,8 +84,8 @@ export const freshnessTick = async (deps: FlowDeps, home: string, opts: Freshnes
     }
     const hook = deps.config.hooks.threadReply;
     if (silentMin >= deps.config.postAfterMin && hook && lane.thread !== "none" && (current.lastAutoReplyAt ?? 0) < heard) {
-      const fromSession = deps.config.features.sessionReports ? await laneSessionReport(deps.run, deps.config.sessionsDir, lane) : null;
-      const report = fromSession ?? lastReportLine(await readScreen(deps.run, lane.pane, 200), lane.key);
+      const fromSession = progress?.report ?? null;
+      const report = fromSession ?? lastReportLine(screen, lane.key);
       // Two screen reads are a full loop interval apart: a screen line counts only once it is still there on the next
       // tick. A session-file report is the whole argv the lane sent, so it needs no second look.
       const seenBefore = fromSession ?? current.lastSeenReport;
