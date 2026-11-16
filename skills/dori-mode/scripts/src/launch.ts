@@ -1,6 +1,7 @@
 import { fill } from "./config.ts";
 import type { FlowDeps } from "./done-flow.ts";
-import { readScreen, statusLookup } from "./panes.ts";
+import { launchFinished, launchScreen } from "./launch-finished.ts";
+import { statusLookup } from "./panes.ts";
 import { LANE_KEY, type Lane } from "./registry.ts";
 import { iso } from "./run.ts";
 import { doneSyntaxErrors } from "./signals.ts";
@@ -87,10 +88,14 @@ export const launchLane = async (deps: FlowDeps, input: LaunchInput): Promise<{ 
     return lane;
   });
   await deps.clock.sleep(20_000);
-  const screen = await readScreen(deps.run, pane, 40);
+  // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/launch-finished.ts; reimplemented by dip-con.
+  const screen = await launchScreen(deps, lane, 40);
+  if (screen === null) return { lane, startup: `STARTUP_DONE ${input.key}` };
   const bad = startupFailure(screen);
   if (bad) return { lane, startup: `STARTUP_ERROR ${input.key} ${pane}: ${bad}` };
   const { status, error } = await statusLookup(deps.run, pane);
+  if (!status && (!error || /\b(?:pane[_ -])?not[_ -]found\b/i.test(error)) && launchFinished((await deps.registry.read(lane.key)) ?? lane))
+    return { lane, startup: `STARTUP_DONE ${input.key}` };
   if (status === "idle" || status === "working") return { lane, startup: `STARTUP_OK ${input.key} ${pane}` };
   const why = error ? `status lookup failed: ${error}` : `no ready agent status (${status ?? "none"})`;
   return { lane, startup: `STARTUP_UNCONFIRMED ${input.key} ${pane}: ${why}; last lines: ${lastLines(screen)}` };

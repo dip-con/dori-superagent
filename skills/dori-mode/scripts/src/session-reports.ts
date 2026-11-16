@@ -36,7 +36,7 @@ export const lastSessionReport = (entries: readonly Record<string, unknown>[], k
 };
 
 /** Most registry rows carry no session id, so one is resolved from the lane's pane the way `dori sync` does. A failed lookup falls back to the screen. */
-export const laneSessionReport = async (run: Runner, sessionsDir: string, lane: Lane): Promise<string | null> => {
+export const laneSessionProgress = async (run: Runner, sessionsDir: string, lane: Lane): Promise<{ readonly report: string | null; readonly activity: string } | null> => {
   let id = lane.session;
   if (!id && lane.pane && lane.cwd) {
     try {
@@ -46,5 +46,34 @@ export const laneSessionReport = async (run: Runner, sessionsDir: string, lane: 
     }
   }
   const file = id ? findSessionFile(sessionsDir, id, lane.cwd) : undefined;
-  return file ? lastSessionReport(readSessionTail(file), lane.key) : null;
+  if (!file) return null;
+  const entries = readSessionTail(file);
+  // Actual output only: prompts and tool-call arguments may quote an old failure or the detection regex.
+  const activity: string[] = [];
+  for (const entry of entries) {
+    const message = entry.message;
+    if (entry.type !== "message" || typeof message !== "object" || message === null ||
+      !("role" in message) || !["assistant", "toolResult"].includes(String(message.role))) continue;
+    if ("errorMessage" in message && typeof message.errorMessage === "string") activity.push(message.errorMessage);
+    if (!("content" in message)) continue;
+    if (typeof message.content === "string") activity.push(message.content);
+    else if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (typeof part === "object" && part !== null && "type" in part && part.type === "text" && "text" in part && typeof part.text === "string") activity.push(part.text);
+      }
+    }
+  }
+  return { report: lastSessionReport(entries, lane.key), activity: activity.join("\n") };
+};
+
+// Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/reports.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Share ordered failure detection between session tails and freshness screens without writing a journal.
+export const compactionFailed = (text: string): boolean => {
+  const visible = Bun.stripANSI(text);
+  const lastAt = (pattern: RegExp): number => {
+    let at = -1;
+    for (const match of visible.matchAll(pattern)) at = match.index;
+    return at;
+  };
+  return lastAt(/compaction (?:failed|failure|error)|failed to compact|error (?:during|in) compaction|auto-?compaction failed/gi) >
+    lastAt(/^\s*[^\w\n]*(?:Working|Running)\b/gim);
 };

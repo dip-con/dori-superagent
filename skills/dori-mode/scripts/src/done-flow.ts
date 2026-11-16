@@ -3,7 +3,8 @@ import { existsSync } from "node:fs";
 import { type DoriConfig, fill } from "./config.ts";
 import { type Lane, type Registry, statusOf, withStatus } from "./registry.ts";
 import { type Clock, iso, type Runner } from "./run.ts";
-import { sendVerified } from "./panes.ts";
+import { paneNotFound, sendVerified } from "./panes.ts";
+import { launchFinished } from "./launch-finished.ts";
 import { checkDone, type SignalIo } from "./signals.ts";
 
 export type FlowDeps = {
@@ -83,8 +84,13 @@ export const closeLane = async (deps: FlowDeps, lane: Lane, note: string): Promi
     const r = await deps.run(fill(hook, { thread: lane.thread, text: note, key: lane.key }));
     cleanup.push(r.code === 0 ? "thread marked done" : `thread hook failed: ${r.err.slice(0, 160)}`);
   }
-  if (lane.tab) cleanup.push((await deps.run(["herdr", "tab", "close", lane.tab])).code === 0 ? `tab ${lane.tab} closed` : `tab ${lane.tab} not closed`);
-  else if (lane.pane) cleanup.push((await deps.run(["herdr", "pane", "close", lane.pane])).code === 0 ? `pane ${lane.pane} closed` : `pane ${lane.pane} not closed`);
+  // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/launch-finished.ts; reimplemented by dip-con.
+  const kind = lane.tab ? "tab" : "pane";
+  const target = lane.tab ?? lane.pane;
+  if (target) {
+    const result = await deps.run(["herdr", kind, "close", target]);
+    cleanup.push(result.code === 0 ? `${kind} ${target} closed` : paneNotFound(result) && launchFinished(lane) ? `${kind} ${target} already gone (finished)` : `${kind} ${target} not closed`);
+  }
   const at = iso(deps.clock);
   const receipt = { checks, note, cleanup };
   await deps.registry.update(lane.key, (cur) => withStatus(cur ?? lane, "closed", note, at, { closedAt: at, receipt }));

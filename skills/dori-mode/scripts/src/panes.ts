@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 
-import type { Clock, Runner } from "./run.ts";
+import type { Clock, Ran, Runner } from "./run.ts";
 
 const omocatHome = (): string => process.env.OMOCAT_HOME ?? `${process.env.HOME}/.omocat`;
 /** Kill switch file for the adapter path (redesign S9/S10). Present: lane messages go through `sess.ts send <key>`. */
@@ -32,8 +32,20 @@ export const listPanes = async (run: Runner): Promise<Pane[]> => {
   return (JSON.parse(r.out) as { result: { panes: Pane[] } }).result.panes;
 };
 
-export const readScreen = async (run: Runner, pane: string, lines?: number): Promise<string> =>
-  (await run(["herdr", "pane", "read", pane, "--source", lines ? "recent" : "visible", ...(lines ? ["--lines", String(lines)] : [])])).out;
+export const paneNotFound = (result: Ran): boolean =>
+  result.code !== 0 && /\b(?:pane[_ -])?not[_ -]found\b/i.test(`${result.err}\n${result.out}`);
+
+export class PaneReadError extends Error {
+  constructor(readonly pane: string, readonly result: Ran) {
+    super(`herdr pane read ${pane} failed: ${result.err || result.out}`);
+  }
+}
+
+export const readScreen = async (run: Runner, pane: string, lines?: number): Promise<string> => {
+  const result = await run(["herdr", "pane", "read", pane, "--source", lines ? "recent" : "visible", ...(lines ? ["--lines", String(lines)] : [])]);
+  if (result.code !== 0) throw new PaneReadError(pane, result);
+  return result.out;
+};
 
 /** States herdr reports for a pane whose agent is running. A screen read never stands in for these. */
 export const ALIVE_STATUSES: ReadonlySet<string> = new Set(["idle", "working", "blocked", "done"]);

@@ -1,5 +1,7 @@
 import type { DoriConfig } from "./config.ts";
+import { launchFinished, launchScreen } from "./launch-finished.ts";
 import { ALIVE_STATUSES, listPanes, readScreen } from "./panes.ts";
+import { Registry, statusOf } from "./registry.ts";
 import type { Runner } from "./run.ts";
 
 /** Unrecognised ticks in a row before one alert names the pane. */
@@ -20,6 +22,8 @@ export const deadPaneTick = async (run: Runner, config: DoriConfig, seen: Set<st
   const watch = new Set(config.workspaces);
   const skip = new Set([config.leadPane, ...config.ignorePanes].filter(Boolean));
   const marked = (tail: string) => config.deadPanePatterns.some((p) => tail.includes(p.toLowerCase()));
+  const registry = new Registry(config.stateDir);
+  const lanes = await registry.list();
   for (const pane of await listPanes(run)) {
     if (skip.has(pane.pane_id) || (watch.size > 0 && !watch.has(pane.workspace_id))) continue;
     if (pane.agent_status && ALIVE_STATUSES.has(pane.agent_status)) {
@@ -27,7 +31,21 @@ export const deadPaneTick = async (run: Runner, config: DoriConfig, seen: Set<st
       state.lastTail.delete(pane.pane_id);
       continue;
     }
-    const tail = (await readScreen(run, pane.pane_id, 6)).toLowerCase();
+    // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/launch-finished.ts; reimplemented by dip-con.
+    const owners = lanes.filter((l) => l.pane === pane.pane_id);
+    const owner = owners.find((l) => !launchFinished(l)) ?? owners.find((l) => statusOf(l) !== "closed") ?? owners[0];
+    const lane = owner && launchFinished(owner) ? owner : undefined;
+    if (lane) {
+      state.unknown.delete(pane.pane_id);
+      state.lastTail.delete(pane.pane_id);
+      const mark = `finished:${lane.key}:${hourKey}`;
+      if (!seen.has(mark)) out.push(`INFO ${lane.key} finished (${statusOf(lane)}); pane/session absent`);
+      seen.add(mark);
+      continue;
+    }
+    const screen = owner ? await launchScreen({ run, registry }, owner, 6) : await readScreen(run, pane.pane_id, 6);
+    if (screen === null) continue;
+    const tail = screen.toLowerCase();
     const previous = state.lastTail.get(pane.pane_id);
     state.lastTail.set(pane.pane_id, tail);
     if (marked(tail)) {
