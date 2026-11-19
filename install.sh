@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Installs the dori-mode skill and the `dori` CLI.
-# Usage: curl -fsSL https://raw.githubusercontent.com/sisyphuslabs/dori-superagent/main/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/dip-con/dori-superagent/main/install.sh | bash
 # Needs: git, bun 1.3+. Optional env: DORI_SRC (clone dir), SKILLS_DIR (where your agent loads skills).
 set -euo pipefail
 
-repo="https://github.com/sisyphuslabs/dori-superagent.git"
+repo="https://github.com/dip-con/dori-superagent.git"
 src="${DORI_SRC:-$HOME/.dori/src}"
 skills="${SKILLS_DIR:-$HOME/.agents/skills}"
 
