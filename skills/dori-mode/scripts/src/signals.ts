@@ -16,7 +16,7 @@ export type Signal =
   | { readonly kind: "deployed"; readonly app: string; readonly sha: string }
   | { readonly kind: "approved"; readonly key: string };
 
-export type SignalIo = { readonly http?: Http; readonly cwd?: string; readonly home?: string };
+export type SignalIo = { readonly http?: Http; readonly cwd?: string; readonly home?: string; readonly gitlabHost?: string; readonly deployHost?: string; readonly deployStateDir?: string };
 
 export const COMMAND_TIMEOUT_MS = 120_000;
 
@@ -61,16 +61,14 @@ const readJson = (s: string, i: number): { readonly value: unknown; readonly end
   }
 };
 
-// Dandori local signals (self-hosted GitLab, NAS deploy state, owner approval).
-export const GITLAB_HOST = process.env.DORI_GITLAB_HOST ?? "gitlab.bizcorelab.com";
-export const DEPLOY_HOST = process.env.DORI_DEPLOY_HOST ?? "ubuntu-nas";
-export const DEPLOY_STATE_DIR = process.env.DORI_DEPLOY_STATE_DIR ?? "/srv/apps/.deploy-state";
+// Local signals (self-hosted GitLab, deploy-state host, lead approval). Hosts come from the config (gitlabHost, deployHost, deployStateDir).
 export const approvalsDir = (): string => process.env.DORI_APPROVALS_DIR ?? `${process.env.HOME}/.dori/state/approvals`;
 const glRef = (s: string): { readonly repo: string; readonly n: string } | null => {
   const m = /gitlab:([\w.-]+(?:\/[\w.-]+)+?)[!#](\d+)\b/.exec(s);
   return m?.[1] && m[2] ? { repo: m[1], n: m[2] } : null;
 };
-const glab = (path: string): string[] => ["env", "GLAB_SEND_TELEMETRY=0", "glab", "api", "--hostname", GITLAB_HOST, path];
+const glab = (host: string, path: string): string[] => ["env", "GLAB_SEND_TELEMETRY=0", "glab", "api", "--hostname", host, path];
+const GITLAB_UNSET = "gitlabHost not set (~/.dori/config.json or DORI_GITLAB_HOST)";
 
 export const splitDone = (done: string): string[] => {
   const body = done.replace(/^Done\s*=\s*/i, "");
@@ -199,18 +197,21 @@ export const checkSignal = async (signal: string, run: Runner, io: SignalIo = {}
   }
   switch (sig.kind) {
     case "gitlab-merged": {
-      const r = await run(glab(`projects/${encodeURIComponent(sig.repo)}/merge_requests/${sig.n}`));
+      if (!io.gitlabHost) return { signal: s, ok: false, detail: GITLAB_UNSET };
+      const r = await run(glab(io.gitlabHost, `projects/${encodeURIComponent(sig.repo)}/merge_requests/${sig.n}`));
       const j = r.code === 0 ? (JSON.parse(r.out) as { state?: string; merge_commit_sha?: string | null; squash_commit_sha?: string | null }) : {};
       const sha = j.merge_commit_sha ?? j.squash_commit_sha ?? "";
       return { signal: s, ok: j.state === "merged" && sha.length > 0, detail: j.state ? `${j.state} ${sha.slice(0, 10)}`.trim() : r.err || "no answer" };
     }
     case "gitlab-closed": {
-      const r = await run(glab(`projects/${encodeURIComponent(sig.repo)}/issues/${sig.n}`));
+      if (!io.gitlabHost) return { signal: s, ok: false, detail: GITLAB_UNSET };
+      const r = await run(glab(io.gitlabHost, `projects/${encodeURIComponent(sig.repo)}/issues/${sig.n}`));
       const j = r.code === 0 ? (JSON.parse(r.out) as { state?: string }) : {};
       return { signal: s, ok: j.state === "closed", detail: j.state ?? (r.err || "no answer") };
     }
     case "deployed": {
-      const r = await run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", DEPLOY_HOST, "cat", `${DEPLOY_STATE_DIR}/${sig.app}.sha`]);
+      if (!io.deployHost || !io.deployStateDir) return { signal: s, ok: false, detail: "deployHost/deployStateDir not set (~/.dori/config.json or DORI_DEPLOY_HOST, DORI_DEPLOY_STATE_DIR)" };
+      const r = await run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", io.deployHost, "cat", `${io.deployStateDir}/${sig.app}.sha`]);
       const live = r.code === 0 ? r.out.trim() : "";
       const ok = live.length >= 7 && (live.startsWith(sig.sha) || sig.sha.startsWith(live));
       return { signal: s, ok, detail: live ? `live ${live.slice(0, 10)}` : r.err || "no deploy state" };

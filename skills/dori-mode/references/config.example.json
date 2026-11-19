@@ -79,5 +79,8 @@
     "obligations": true,
     "leadWatch": true,
     "sessionReports": true
-  }
+  },
+  "gitlabHost": "",
+  "deployHost": "",
+  "deployStateDir": ""
 }

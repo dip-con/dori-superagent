@@ -16,7 +16,7 @@ export type FlowDeps = {
   readonly signalIo?: SignalIo;
 };
 
-const signalIo = (deps: FlowDeps, lane: Lane): SignalIo => ({ cwd: lane.cwd ?? deps.config.defaultCwd, ...deps.signalIo });
+const signalIo = (deps: FlowDeps, lane: Lane): SignalIo => ({ cwd: lane.cwd ?? deps.config.defaultCwd, gitlabHost: deps.config.gitlabHost, deployHost: deps.config.deployHost, deployStateDir: deps.config.deployStateDir, ...deps.signalIo });
 
 const windowMs = (deps: FlowDeps): number => deps.config.closeAfterMin * 60_000;
 

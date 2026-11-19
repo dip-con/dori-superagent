@@ -69,6 +69,11 @@ export type DoriConfig = {
   readonly leadSessionFile: string;
   readonly leadWatch: LeadWatch;
   readonly features: Features;
+  /** Self-hosted GitLab host for `merged|closed gitlab:` signals; blank leaves those signals unconfigured. */
+  readonly gitlabHost: string;
+  /** SSH host whose deployStateDir holds `<app>.sha` for `deployed <app>@<sha>`; blank leaves that signal unconfigured. */
+  readonly deployHost: string;
+  readonly deployStateDir: string;
 };
 
 export const defaultConfig = (home = homedir()): DoriConfig => ({
@@ -96,6 +101,9 @@ export const defaultConfig = (home = homedir()): DoriConfig => ({
   leadSessionFile: "",
   leadWatch: { pausedMin: 2, autoResume: false, restartProposeMin: 0 },
   features: { hourglass: true, obligations: true, leadWatch: true, sessionReports: true },
+  gitlabHost: "",
+  deployHost: "",
+  deployStateDir: "",
 });
 
 export const configPath = (): string => process.env.DORI_CONFIG ?? join(homedir(), ".dori", "config.json");
@@ -114,6 +122,9 @@ export const loadConfig = async (path = configPath(), home = homedir()): Promise
     sessionsDir: expandHome(merged.sessionsDir, home),
     leadSessionFile: merged.leadSessionFile ? expandHome(merged.leadSessionFile, home) : "",
     leadPane: process.env.DORI_LEAD_PANE ?? merged.leadPane,
+    gitlabHost: process.env.DORI_GITLAB_HOST ?? merged.gitlabHost,
+    deployHost: process.env.DORI_DEPLOY_HOST ?? merged.deployHost,
+    deployStateDir: process.env.DORI_DEPLOY_STATE_DIR ?? merged.deployStateDir,
   };
 };
 
