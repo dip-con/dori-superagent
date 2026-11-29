@@ -42,6 +42,8 @@ export type GuardThresholds = {
 
 export type DoriConfig = {
   readonly stateDir: string;
+  /** Where `launch` opens a lane: a herdr tab, or an `hc:<key>` Doriterm terminal (needs ~/.omocat/pane-cli.ts). `--backend` overrides it. */
+  readonly laneBackend: "herdr" | "hc";
   readonly laneWorkspace: string;
   readonly workspaces: readonly string[];
   readonly ignorePanes: readonly string[];
@@ -78,6 +80,7 @@ export type DoriConfig = {
 
 export const defaultConfig = (home = homedir()): DoriConfig => ({
   stateDir: join(home, ".dori", "state"),
+  laneBackend: "herdr",
   laneWorkspace: "",
   workspaces: [],
   ignorePanes: [],

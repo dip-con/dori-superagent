@@ -4,23 +4,23 @@ import { launchScreen } from "./launch-finished.ts";
 import { checkPausedLane } from "./pause.ts";
 import { sendVerified } from "./panes.ts";
 import { type Lane, statusOf } from "./registry.ts";
-import { compactionFailed, laneSessionProgress } from "./session-reports.ts";
+import { compactionFailed, cutCodeTail, laneSessionProgress, lastLoggedReport } from "./session-reports.ts";
 
 export const lastReportLine = (screen: string, key: string): string | null => {
-  const grammar = new RegExp(`\\[REPORT\\] ${key.replace(/[.]/g, "\\.")} \\| (milestone|blocker|question|done) \\| (?!<what)\\S`);
+  // Only a line that starts with the report counts: one in the middle of a line is code or a command that sends it.
+  const grammar = new RegExp(`^\\s*\\[REPORT\\] ${key.replace(/[.]/g, "\\.")} \\| (milestone|blocker|question|done) \\| (?!<what)\\S`);
   const lines = screen.split("\n");
   const at = lines.findLastIndex((l) => grammar.test(l));
   if (at < 0) return null;
   // The pane wraps a long report over several screen lines; keep reading until a blank line or the next block.
-  const first = lines[at]!;
-  const parts = [first.slice(first.indexOf("[REPORT]")).trim()];
+  const parts = [lines[at]!.trim()];
   for (const l of lines.slice(at + 1)) {
     const t = l.trim();
     if (!t || t.includes("[REPORT]") || /^[─━│╭╰❯>•\-]/.test(t)) break;
     parts.push(t);
   }
-  // A report typed inside a shell command ends at its closing quote; drop the command tail ("... && herdr pane send-keys ...").
-  return parts.join(" ").replace(/["']\s*(?:&&|\|\||;|\||\)).*$/, "").replace(/["'\])\s,]+$/, "");
+  // A report inside a code string ends where that string closes ("...'; print(...", "...\" && herdr ...").
+  return cutCodeTail(parts.join(" "));
 };
 
 export const scrubForThread = (line: string, home: string): string =>
@@ -60,8 +60,10 @@ export const freshnessTick = async (deps: FlowDeps, home: string, opts: Freshnes
     // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/reports.ts; reimplemented by dip-con.
     // Check activity before either sending or proposing a nudge. A file report still avoids a screen read when no nudge is due.
     const progress = deps.config.features.sessionReports ? await laneSessionProgress(deps.run, deps.config.sessionsDir, lane) : null;
+    // What the lead actually received wins over parsing the lane's own session or screen.
+    const received = lastLoggedReport(lane.key, Date.parse(lane.openedAt)) ?? progress?.report ?? null;
     const nudgeDue = silentMin >= deps.config.nudgeAfterMin && (lane.lastNudgeAt ?? 0) < heard;
-    const screen = !progress?.report || nudgeDue || compactionFailed(progress.activity) ? await launchScreen(deps, lane, 200) : "";
+    const screen = !received || nudgeDue || compactionFailed(progress?.activity ?? "") ? await launchScreen(deps, lane, 200) : "";
     if (screen === null) continue;
     if (compactionFailed(`${progress?.activity ?? ""}\n${screen}`)) {
       acts.push({ kind: "stalled", lane: lane.key, detail: "compaction failed; no nudge sent or proposed" });
@@ -84,7 +86,7 @@ export const freshnessTick = async (deps: FlowDeps, home: string, opts: Freshnes
     }
     const hook = deps.config.hooks.threadReply;
     if (silentMin >= deps.config.postAfterMin && hook && lane.thread !== "none" && (current.lastAutoReplyAt ?? 0) < heard) {
-      const fromSession = progress?.report ?? null;
+      const fromSession = received;
       const report = fromSession ?? lastReportLine(screen, lane.key);
       // Two screen reads are a full loop interval apart: a screen line counts only once it is still there on the next
       // tick. A session-file report is the whole argv the lane sent, so it needs no second look.

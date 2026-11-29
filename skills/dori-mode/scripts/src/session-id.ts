@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readdirSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 import { paneNotFound } from "./panes.ts";
@@ -39,7 +39,9 @@ const descendants = (table: readonly Proc[], root: number): Proc[] => {
   return out;
 };
 
-export const sessionDirFor = (sessionsDir: string, cwd: string): string => join(sessionsDir, `--${cwd.replace(/^\//, "").replace(/\//g, "-")}--`);
+/** OMO names the directory after the real cwd (/tmp -> /private/tmp); a path that does not exist is used as given. */
+const realCwd = (cwd: string): string => { try { return realpathSync(cwd); } catch { return cwd; } };
+export const sessionDirFor = (sessionsDir: string, cwd: string): string => join(sessionsDir, `--${realCwd(cwd).replace(/^\//, "").replace(/\//g, "-")}--`);
 
 /** The session file for `id`: in the cwd's directory when it is known, else searched across every session directory. */
 export const findSessionFile = (sessionsDir: string, id: string, cwd?: string): string | undefined => {

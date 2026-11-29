@@ -211,7 +211,11 @@ test("a report wrapped over several pane lines is read whole, up to the blank li
   expect(lastReportLine(screen, "quiet-lane")).toBe("[REPORT] quiet-lane | milestone | MR 236 merged, waiting for deploy. Backup is prod-before-order.dump. 4 review notes fixed.");
 });
 
-test("a wrapped report sent from a shell command stops at the closing quote", () => {
-  const screen = [' $ herdr pane send-text w:p1 "[REPORT] quiet-lane | milestone | key saved, GTM via API only. MR 239', ' waiting for review." && herdr pane send-keys w:p1 Enter && echo sent', " ✓ <1s sent"].join("\n");
-  expect(lastReportLine(screen, "quiet-lane")).toBe("[REPORT] quiet-lane | milestone | key saved, GTM via API only. MR 239 waiting for review.");
+test("a report inside a command or code on the screen is not a report line; one that starts the line is cut where its string closes", () => {
+  const command = [' $ herdr pane send-text w:p1 "[REPORT] quiet-lane | milestone | key saved, GTM via API only. MR 239', ' waiting for review." && herdr pane send-keys w:p1 Enter && echo sent', " ✓ <1s sent"].join("\n");
+  expect(lastReportLine(command, "quiet-lane")).toBeNull();
+  // The line th-content1 leaked into Discord on 2026-11-29 (eval code that sends the report through pane-cli).
+  const leaked = "[REPORT] th-content1 | milestone | 공용 근거·사업분아4쪽·홈·회사소개·IR 구현. 타입 검사 및 QA36 8/8 PASS. 390/1440 직접 확인, IR 200% 확대 넘치0. 제품5쪽 병렬 구현 뒤 production 전체 QA·dev MR·dev2 배포 진행. 증거 ~/.omodori/reports/th-content1/evidence.md'; print((await Bun.$";
+  expect(lastReportLine(` const msg='${leaked}`, "th-content1")).toBeNull();
+  expect(lastReportLine(` ${leaked}`, "th-content1")).toBe(leaked.slice(0, leaked.indexOf("'; print")));
 });

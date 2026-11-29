@@ -55,7 +55,7 @@ const key = flags.positionals[0];
 const loopMin = Number(opt("loop") ?? 0);
 
 const lane = async (k: string | undefined) => {
-  const found = k ? await deps.registry.read(k) : await deps.registry.byPane(process.env.HERDR_PANE_ID ?? "");
+  const found = k ? await deps.registry.read(k) : await deps.registry.byPane(process.env.HERDR_PANE_ID ?? process.env.DORI_PANE ?? "");
   if (!found) return die(k ? `no registered lane "${k}"` : "no open lane is registered for this pane");
   if (statusOf(found) === "closed") return die(`lane ${found.key} is already closed`);
   return found;
@@ -65,7 +65,9 @@ const lane = async (k: string | undefined) => {
 try {
   switch (command) {
     case "launch": {
-      const r = await launchLane(deps, { key: key ?? "", title: need("title"), brief: need("brief"), done: need("done"), thread: opt("thread"), model: opt("model"), cwd: opt("cwd") });
+      const backend = opt("backend");
+      if (backend !== undefined && backend !== "hc" && backend !== "herdr") die(`--backend must be hc or herdr, not ${backend}`);
+      const r = await launchLane(deps, { key: key ?? "", title: need("title"), brief: need("brief"), done: need("done"), thread: opt("thread"), model: opt("model"), cwd: opt("cwd"), backend: backend as "hc" | "herdr" | undefined });
       console.log(`LAUNCHED ${r.lane.key} pane=${r.lane.pane} tab=${r.lane.tab ?? "?"}`);
       console.log(r.startup);
       process.exit(/^(STARTUP_OK|STARTUP_DONE)\b/.test(r.startup) ? 0 : 3);

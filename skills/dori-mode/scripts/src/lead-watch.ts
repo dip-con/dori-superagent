@@ -100,7 +100,10 @@ export const leadWatchTick = async (deps: LeadWatchDeps, state: LeadState): Prom
       if (!PAUSED.test(screen)) out.push(`LEAD_RESUME_SKIPPED ${config.leadPane}: no Paused footer on screen`);
       else if (!emptyInput(screen)) out.push(`LEAD_PAUSED_INPUT ${config.leadPane}: paused with text in its input; not typing`);
       else {
-        const sent = (await run(["herdr", "pane", "send-text", config.leadPane, "/resume"])).code === 0 && (await run(["herdr", "pane", "send-keys", config.leadPane, "enter"])).code === 0;
+        // An hc lead (`hc:<name>`) takes text only with Enter (`pane run` = hc send).
+        const sent = config.leadPane.startsWith("hc:")
+          ? (await run(["herdr", "pane", "run", config.leadPane, "/resume"])).code === 0
+          : (await run(["herdr", "pane", "send-text", config.leadPane, "/resume"])).code === 0 && (await run(["herdr", "pane", "send-keys", config.leadPane, "enter"])).code === 0;
         out.push(`LEAD_RESUMED ${config.leadPane} ${sent ? "sent" : "send-failed"}`);
       }
     }

@@ -83,8 +83,13 @@ export const sendVerified = async (run: Runner, clock: Clock, pane: string, text
   }
   const before = await statusLookup(run, pane);
   if (before.error) console.error(`sendVerified ${pane}: status lookup failed before send: ${before.error}`);
-  if ((await run(["herdr", "pane", "send-text", pane, text])).code !== 0) return "failed";
-  await run(["herdr", "pane", "send-keys", pane, "enter"]);
+  // An hc terminal (`hc:<name>`) has no paste without Enter: `pane run` (hc send) pastes and presses Enter once.
+  if (pane.startsWith("hc:")) {
+    if ((await run(["herdr", "pane", "run", pane, text])).code !== 0) return "failed";
+  } else {
+    if ((await run(["herdr", "pane", "send-text", pane, text])).code !== 0) return "failed";
+    await run(["herdr", "pane", "send-keys", pane, "enter"]);
+  }
   if (before.status === "working") return "unconfirmed";
   for (let attempt = 0; attempt < 6; attempt++) {
     await clock.sleep(700);

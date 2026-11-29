@@ -7,7 +7,7 @@ export const cliOptions = (rest: string[]) => {
     strict: false,
     options: {
       title: { type: "string" }, brief: { type: "string" }, done: { type: "string" }, thread: { type: "string" },
-      model: { type: "string" }, cwd: { type: "string" }, pane: { type: "string" }, evidence: { type: "string" },
+      model: { type: "string" }, cwd: { type: "string" }, backend: { type: "string" }, pane: { type: "string" }, evidence: { type: "string" },
       reason: { type: "string", multiple: true }, note: { type: "string" }, write: { type: "boolean" }, loop: { type: "string" },
       once: { type: "boolean" }, "no-nudge": { type: "boolean" }, lane: { type: "string", multiple: true },
       to: { type: "string" }, text: { type: "string" }, edit: { type: "string" },

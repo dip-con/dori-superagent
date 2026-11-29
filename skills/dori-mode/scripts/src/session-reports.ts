@@ -1,8 +1,34 @@
+import { existsSync, readFileSync } from "node:fs";
+
 import type { Lane } from "./registry.ts";
 import type { Runner } from "./run.ts";
 import { findSessionFile, procTable, readSessionTail, resolveSession } from "./session-id.ts";
 
 const KINDS = "milestone|blocker|question|done";
+
+/**
+ * A report quoted inside code ends where its string literal closes: at a backtick or a (literal or escaped) newline, or
+ * at a quote followed by `;` `)` `,` `+` `|` `&&` or the end. A quote inside the text ("don't") stays.
+ */
+export const cutCodeTail = (text: string): string =>
+  text.split(/\\n|\n|`/)[0]!.replace(/["']\s*(?:[;),+|]|&&|$).*$/, "").replace(/['"\])\s,\\]+$/, "").trim();
+
+/** omodori pane-cli.ts writes each `[REPORT]` the lead actually received here, one JSON line `{at, text}` per report. */
+export const laneReportLog = (key: string): string => `${process.env.OMOCAT_HOME ?? `${process.env.HOME}/.omocat`}/state/lane-reports/${key}.ndjson`;
+
+/** The newest report the lead received from this lane since `sinceMs` (its launch), or null. */
+export const lastLoggedReport = (key: string, sinceMs: number, file = laneReportLog(key)): string | null => {
+  if (!existsSync(file)) return null;
+  const grammar = new RegExp(`^\\[REPORT\\] ${key.replace(/[.]/g, "\\.")} \\| (${KINDS}) \\| \\S`);
+  let last: string | null = null;
+  for (const line of readFileSync(file, "utf8").split("\n").slice(-200)) {
+    try {
+      const e = JSON.parse(line) as { at?: string; text?: string };
+      if (typeof e.text === "string" && grammar.test(e.text) && Date.parse(e.at ?? "") >= sinceMs) last = e.text.split("\n")[0]!.trim();
+    } catch { /* a torn last line */ }
+  }
+  return last;
+};
 
 const strings = (v: unknown, out: string[] = []): string[] => {
   if (typeof v === "string") out.push(v);
@@ -26,7 +52,7 @@ export const lastSessionReport = (entries: readonly Record<string, unknown>[], k
       if (part.type !== "toolCall") continue;
       for (const s of strings(part.arguments)) {
         for (const hit of s.matchAll(grammar)) {
-          const text = (hit[2] ?? "").split("\\n")[0]!.replace(/['\])\s,\\]+$/, "").trim();
+          const text = cutCodeTail(hit[2] ?? "");
           if (text) last = `[REPORT] ${key} | ${hit[1]} | ${text}`;
         }
       }
