@@ -1,71 +1,57 @@
-// Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/test/launch-finished.test.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Exercise fork herdr startup races and finished-pane consumers using fakes.
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deadPaneTick, newDeadPaneState } from "../src/dead-panes.ts";
-import { closeLane } from "../src/done-flow.ts";
 import { launchLane } from "../src/launch.ts";
-import type { Lane, LaneStatus } from "../src/registry.ts";
+import { Reports } from "../src/reports.ts";
 import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
 
-const T0 = Date.parse("2026-01-01T12:00:00Z");
-let state: ReturnType<typeof withState>;
-beforeEach(() => { state = withState(); });
-afterEach(() => state.done());
-const lane: Lane = { key: "fast", title: "fast", pane: "w:p9", thread: "none", brief: "/b.md", done: "closed a/b#1", openedAt: new Date(T0).toISOString() };
-
-for (const status of ["closed", "done-claimed", "verified-done", "working"] satisfies LaneStatus[]) {
-  for (const disappearance of ["read", "list", "missing"] as const) {
-    test(`startup classifies ${disappearance} disappearance after ${status}`, async () => {
-      const world = newWorld();
-      const brief = join(state.dir, "brief.md");
-      writeFileSync(brief, "brief");
-      const base = depsFor(world, fakeClock(T0), state.dir);
-      const clock = { ...base.clock, sleep: async () => { await base.registry.update("fast", (l) => l ? { ...l, status } : null); } };
-      const run: typeof base.run = async (argv, opts) => {
-        if (argv[0] === "herdr" && argv[1] === "tab" && argv[2] === "create") return { code: 0, out: '{"result":{"root_pane":{"pane_id":"w:p9"}}}', err: "" };
-        if (argv[0] === "herdr" && argv[2] === disappearance) return { code: 1, out: "", err: "pane_not_found" };
-        return base.run(argv, opts);
-      };
-      const startup = await launchLane({ ...base, run, clock }, { key: "fast", title: "fast", brief, done: lane.done }).then((r) => r.startup, (e: unknown) => `THREW ${String(e)}`);
-      if (status === "working") expect(startup).toStartWith(disappearance === "read" ? "THREW Error: herdr pane read" : "STARTUP_UNCONFIRMED fast");
-      else expect(startup).toBe("STARTUP_DONE fast");
-    });
+for (const check of [1, 2]) {
+  for (const disappearance of ["missing", "read", "list"] as const) {
+    for (const done of ["verified", "journal", "none"] as const) {
+      test(`startup check ${check}: ${disappearance} with ${done} completion`, async () => {
+        const state = withState();
+        try {
+          const brief = join(state.dir, "brief.md");
+          writeFileSync(brief, "brief");
+          const world = newWorld();
+          let waits = 0;
+          const clock = {
+            ...fakeClock(Date.parse("2026-01-01T00:00:00Z")),
+            sleep: async () => {
+              waits++;
+              if (waits !== check || done === "none") return;
+              const lane = await base.registry.read("fast");
+              if (!lane) throw new Error("lane not registered");
+              if (done === "verified") await base.registry.write({ ...lane, status: "verified-done" });
+              else new Reports(state.dir).report("fast", "done", "finished", clock.now());
+            },
+          };
+          const base = depsFor(world, clock, state.dir, { runtime: "hc" });
+          const run = async (argv: readonly string[]) => {
+            if (waits === check && argv[0] === "hc" && argv[1] === "--json") {
+              if (disappearance === "read" && argv[2] === "read") return { code: 3, out: "", err: "not found" };
+              if (argv[2] === "ls" && disappearance === "list") return { code: 3, out: "", err: "not found" };
+              if (argv[2] === "ls" && disappearance === "missing")
+                return { code: 0, out: JSON.stringify({ terminals: [] }), err: "" };
+            }
+            const result = await base.run(argv);
+            const term = world.terminals["t1"];
+            if (argv[0] === "hc" && argv[2] === "send" && term) {
+              term.foreground = { name: "omo", argv: ["omo"], pid: 1 };
+              term.status = { state: "working", app: "omo" };
+            }
+            return result;
+          };
+          const result = await launchLane({ ...base, run }, { key: "fast", title: "t", brief, done: "closed a/b#1" })
+            .then((value) => value.startup)
+            .catch((error: unknown) => `THREW ${String(error)}`);
+          if (done !== "none") expect(result).toBe("STARTUP_DONE fast");
+          else if (disappearance === "read") expect(result).toStartWith("THREW HcError");
+          else expect(result).toStartWith("STARTUP_UNCONFIRMED fast t1:");
+        } finally {
+          state.done();
+        }
+      });
+    }
   }
 }
-
-test("a finished pane with no agent is informational instead of dead or unrecognised", async () => {
-  const world = newWorld();
-  world.panes = [{ pane_id: "w:p9", workspace_id: "w" }];
-  world.screen = "omo has stopped";
-  const deps = depsFor(world, fakeClock(T0), state.dir);
-  await deps.registry.write({ ...lane, status: "done-claimed" });
-  const memory = newDeadPaneState();
-  const seen = new Set<string>();
-  const lines = [];
-  for (let i = 0; i < 3; i++) lines.push(...await deadPaneTick(deps.run, deps.config, seen, "hour", memory));
-  expect(lines).toEqual(["INFO fast finished (done-claimed); pane/session absent"]);
-});
-
-test("an active lane on a reused pane takes precedence over a closed historical owner", async () => {
-  const world = newWorld();
-  world.panes = [{ pane_id: "w:p9", workspace_id: "w" }];
-  world.screen = "omo has stopped";
-  const deps = depsFor(world, fakeClock(T0), state.dir);
-  await deps.registry.write({ ...lane, key: "archived", status: "closed" });
-  await deps.registry.write({ ...lane, key: "current", status: "working" });
-  const memory = newDeadPaneState();
-  const seen = new Set<string>();
-  await deadPaneTick(deps.run, deps.config, seen, "hour", memory);
-  expect(await deadPaneTick(deps.run, deps.config, seen, "hour", memory)).toEqual(["DEAD_PANE w:p9"]);
-});
-
-test("closing a verified lane treats an already missing pane as informational", async () => {
-  const world = newWorld();
-  const base = depsFor(world, fakeClock(T0), state.dir);
-  const run: typeof base.run = async (argv, opts) => argv[0] === "herdr" && argv[2] === "close"
-    ? { code: 1, out: "", err: "pane_not_found" } : base.run(argv, opts);
-  const result = await closeLane({ ...base, run }, { ...lane, status: "verified-done" }, "done");
-  expect(result.closed).toBe(true);
-  expect(result.lines.at(-1)).toContain("already gone (finished)");
-});

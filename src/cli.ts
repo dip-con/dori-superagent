@@ -1,134 +1,141 @@
 #!/usr/bin/env bun
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import {
-  defaultDeps, done, dutyTick, mergeGate, ready, Refusal, report, review, send, startLane, ROLES, type Deps,
-} from "./harness.ts";
-import { shq } from "./herdr.ts";
-import type { Role } from "./store.ts";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
+import { runBacklog, runDuty, runLoop } from "./cli-loops.ts";
+import { status, up } from "./cli-up.ts";
+import { done, ready, report, startLane } from "./lanes.ts";
+import { mergeGate, review } from "./gate.ts";
+import { need, one, parse, textOf, USAGE } from "./cli-args.ts";
+import { defaultDeps, ROLES, type Deps } from "./harness.ts";
+import { ConfigError, hooksSettled } from "./hooks.ts";
+import { send, type SendResult } from "./inbox.ts";
+import { dropQueued, inboxList, releaseHeld, sendToShell } from "./inbox-held.ts";
+import { Refusal } from "./refusal.ts";
+import { runMigrate } from "./migrate.ts";
+import { refText } from "./refs.ts";
+import { ConfigError as RuntimeConfigError, RuntimeChoiceError } from "./runtime/select.ts";
+import { parseRef } from "./runtime/types.ts";
+import type { Role } from "./store-types.ts";
 
-const USAGE = `dori - a proactive multi-session harness on herdr + omo
+const COMMANDS = new Set([
+  "up",
+  "role",
+  "start",
+  "report",
+  "ready",
+  "send",
+  "inbox",
+  "duty",
+  "review",
+  "merge",
+  "done",
+  "status",
+  "loop",
+  "backlog",
+  "migrate",
+]);
 
-  dori up [--cwd DIR]                         open lead + duty panes in a new herdr workspace
-  dori role <lead|duty> [PANE]                register a pane as lead or duty (default: this pane)
-  dori start <key> --brief FILE [--cwd DIR]   open a lane: new tab, omo session, brief + lane rules
-  dori report <key> --text T [--status working|waiting]
-  dori ready <key> --text T --evidence LINK [--evidence LINK ...]
-  dori send <lead|duty|key|pane> --text T     deliver now, or queue until the pane is idle
-  dori duty [--once] [--interval SECONDS]     flush inboxes, nudge idle lanes, escalate, detect lost lanes
-  dori review <owner/repo#N> [--model M]      fresh omo reviewer at the exact head -> receipt
-  dori merge <owner/repo#N> [--dry-run]       CLEAR receipt at head + green checks -> squash merge
-  dori done <key>                             lead closes a READY lane
-  dori status
-
---text may be omitted to read the message from stdin.`;
-
-type Args = { pos: string[]; flags: Map<string, string[]> };
-
-function parse(argv: readonly string[]): Args {
-  const pos: string[] = [];
-  const flags = new Map<string, string[]>();
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]!;
-    if (!a.startsWith("--")) { pos.push(a); continue; }
-    const name = a.slice(2);
-    const next = argv[i + 1];
-    const value = next !== undefined && !next.startsWith("--") ? (i++, next) : "true";
-    flags.set(name, [...(flags.get(name) ?? []), value]);
+/** Prints the line for a delivery that did not land now and returns the exit code: HELD 3, everything else 0. */
+function deliveryOutcome(result: SendResult | undefined, target: string): number {
+  if (result === "HELD") {
+    console.log(`HELD ${target}: delivery may or may not have reached the pane; do not resend`);
+    return 3;
   }
-  return { pos, flags };
-}
-
-const one = (a: Args, f: string): string | undefined => a.flags.get(f)?.at(-1);
-const need = (v: string | undefined, what: string): string => {
-  if (!v) throw new Refusal(`missing ${what}\n\n${USAGE}`);
-  return v;
-};
-
-async function textOf(a: Args): Promise<string> {
-  const t = one(a, "text");
-  if (t !== undefined) return t;
-  if (process.stdin.isTTY) throw new Refusal("give --text or pipe the message on stdin");
-  return (await Bun.stdin.text()).trim();
-}
-
-function renderPrompt(d: Deps, name: string): string {
-  const dir = join(d.store.root, "prompts");
-  mkdirSync(dir, { recursive: true });
-  const src = readFileSync(join(import.meta.dir, "..", "prompts", name), "utf8").replaceAll("{{dori}}", d.doriCmd);
-  const out = join(dir, name);
-  writeFileSync(out, src);
-  return out;
-}
-
-async function up(d: Deps, cwd: string): Promise<void> {
-  const env = { DORI_HOME: d.store.root };
-  const lead = await d.herdr.createWorkspace("dori", cwd);
-  await d.herdr.run(lead.paneId, `${d.agentCmd} --append-system-prompt ${shq(renderPrompt(d, "lead.md"))}`);
-  d.store.setRole("lead", lead.paneId);
-  const duty = await d.herdr.createTab("duty", cwd, lead.workspaceId, env);
-  await d.herdr.run(duty.paneId, `${d.agentCmd} --append-system-prompt ${shq(renderPrompt(d, "duty.md"))}`);
-  d.store.setRole("duty", duty.paneId);
-  const loop = await d.herdr.split(duty.paneId, cwd, env);
-  await d.herdr.run(loop.paneId, `${d.doriCmd} duty --interval 60`);
-  console.log(`UP lead=${lead.paneId} duty=${duty.paneId} loop=${loop.paneId} home=${d.store.root}`);
-}
-
-function status(d: Deps): void {
-  const roles = d.store.roles();
-  console.log(`lead=${roles.lead ?? "-"} duty=${roles.duty ?? "-"} home=${d.store.root}`);
-  for (const l of d.store.lanes()) {
-    const last = l.log.at(-1);
-    const age = Math.round((d.now() - l.lastActivityAt) / 60_000);
-    console.log(`${l.key.padEnd(24)} ${l.status.padEnd(8)} ${l.paneId.padEnd(8)} active ${age}m ago  ${last ? `${last.kind}: ${last.text.slice(0, 60)}` : ""}`);
-  }
+  if (result === "QUEUED") console.log(`QUEUED ${target}`);
+  return 0;
 }
 
 export async function main(argv: readonly string[], d: Deps = defaultDeps()): Promise<number> {
   const a = parse(argv);
+  // --help is a boolean flag, so the word after it is the command: print the usage instead of running it.
+  if (a.flags.has("help")) {
+    console.log(USAGE);
+    return 0;
+  }
   const [cmd, x] = a.pos;
+  if (cmd !== undefined && COMMANDS.has(cmd)) d.usage.touch();
   switch (cmd) {
-    case "up":
-      await up(d, resolve(one(a, "cwd") ?? process.cwd()));
+    case "up": {
+      const cwd = resolve(one(a, "cwd") ?? process.cwd());
+      // Checked before the first session opens: all four sessions would start in it.
+      if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Refusal(`no directory ${cwd}`);
+      await up(d, cwd);
       return 0;
+    }
     case "role": {
       const role = need(x, "role") as Role;
       if (!ROLES.includes(role)) throw new Refusal(`role must be one of ${ROLES.join(", ")}`);
-      const pane = need(a.pos[2] ?? process.env["HERDR_PANE_ID"], "pane id (not inside herdr?)");
-      d.store.setRole(role, pane);
-      console.log(`ROLE ${role}=${pane}`);
+      const given = a.pos[2];
+      const ref = given === undefined ? d.runtimes.selfAny(process.env) : parseRef(given);
+      if (given !== undefined && ref === undefined)
+        throw new Refusal(`${given} is not a session ref (w1:p3, herdr:w1:p3 or hc:t7)`);
+      if (ref === undefined) throw new Refusal(`missing session ref (not inside herdr or hc?)\n\n${USAGE}`);
+      d.store.setRole(role, ref);
+      console.log(`ROLE ${role}=${refText(ref)}`);
       return 0;
     }
     case "start": {
+      const cwd = one(a, "cwd");
+      const workspace = one(a, "workspace");
       const lane = await startLane(d, need(x, "lane key"), need(one(a, "brief"), "--brief"), {
-        cwd: one(a, "cwd"), workspace: one(a, "workspace"),
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(workspace !== undefined ? { group: workspace } : {}),
       });
-      console.log(`STARTED ${lane.key} pane=${lane.paneId} brief=${lane.brief}`);
+      console.log(`STARTED ${lane.key} pane=${refText(lane.sessionRef)} brief=${lane.brief}`);
       return 0;
     }
     case "report": {
       const st = one(a, "status");
       if (st && st !== "working" && st !== "waiting") throw new Refusal("--status must be working or waiting");
-      await report(d, need(x, "lane key"), await textOf(a), st as "working" | "waiting" | undefined);
+      const sent = await report(d, need(x, "lane key"), await textOf(a), st as "working" | "waiting" | undefined);
       console.log(`REPORTED ${x}`);
-      return 0;
+      return deliveryOutcome(sent, "lead");
     }
-    case "ready":
-      await ready(d, need(x, "lane key"), await textOf(a), a.flags.get("evidence") ?? []);
+    case "ready": {
+      const sent = await ready(d, need(x, "lane key"), await textOf(a), a.flags.get("evidence") ?? []);
       console.log(`READY ${x}`);
-      return 0;
-    case "send":
-      console.log(`${await send(d, need(x, "target"), await textOf(a), one(a, "from") ?? process.env["DORI_LANE"] ?? "cli")} ${x}`);
-      return 0;
-    case "duty": {
-      const interval = Number(one(a, "interval") ?? "60") * 1000;
-      do {
-        for (const e of await dutyTick(d)) console.log(`DUTY ${e.lane ?? e.pane} ${e.action}`);
-        if (one(a, "once")) break;
-        await Bun.sleep(interval);
-      } while (true);
-      return 0;
+      return deliveryOutcome(sent, "lead");
     }
+    case "send": {
+      const target = need(x, "target");
+      const deliver = one(a, "to-shell") === "true" ? sendToShell : send;
+      const sent = await deliver(d, target, await textOf(a), one(a, "from") ?? process.env["DORI_LANE"] ?? "cli");
+      if (sent === "DELIVERED") console.log(`DELIVERED ${target}`);
+      return deliveryOutcome(sent, target);
+    }
+    case "inbox": {
+      const target = need(a.pos[2], "target");
+      if (x === "list") {
+        const { paneId, entries } = inboxList(d, target);
+        if (entries.length === 0) console.log(`EMPTY ${paneId}`);
+        for (const e of entries)
+          console.log(`${e.index} ${e.state} from ${e.from} queued ${new Date(e.at).toISOString()} ${e.preview}`);
+        return 0;
+      }
+      if (x === "ack" || x === "resend") {
+        const index = Number(need(a.pos[3], "entry index (see dori inbox list)"));
+        const paneId = releaseHeld(d, target, index, x);
+        console.log(
+          x === "ack" ? `ACKED ${paneId} ${index}` : `RELEASED ${paneId} ${index}: the next flush delivers it`,
+        );
+        return 0;
+      }
+      if (x === "drop") {
+        const all = one(a, "all") === "true";
+        if (all && a.pos[3] !== undefined) throw new Refusal("give either an entry index or --all, not both");
+        const index = all ? Number.NaN : Number(need(a.pos[3], "entry index (see dori inbox list)"));
+        const { paneId, dropped } = dropQueued(d, target, index, all);
+        console.log(all ? `DROPPED ${paneId} ${dropped} queued entries` : `DROPPED ${paneId} ${index}`);
+        return 0;
+      }
+      throw new Refusal(`unknown inbox command ${x}\n\n${USAGE}`);
+    }
+    case "duty":
+      return runDuty(d, a, x);
+    case "loop":
+      return runLoop(d, a, x);
+    case "backlog":
+      return runBacklog(d, a, x);
     case "review": {
       const r = await review(d, need(x, "PR"), one(a, "model"));
       console.log(`REVIEW ${x} head=${r.sha} verdict=${r.verdict}`);
@@ -141,20 +148,37 @@ export async function main(argv: readonly string[], d: Deps = defaultDeps()): Pr
       await done(d, need(x, "lane key"));
       console.log(`DONE ${x}`);
       return 0;
+    case "migrate":
+      return runMigrate(d, a);
     case "status":
       status(d);
       return 0;
     default:
       console.log(USAGE);
-      return cmd === undefined || cmd === "help" || cmd === "--help" ? 0 : 64;
+      return cmd === undefined || cmd === "help" ? 0 : 64;
   }
 }
 
 if (import.meta.main) {
+  const deps = defaultDeps();
+  let code = 0;
   try {
-    process.exit(await main(process.argv.slice(2)));
+    code = await main(process.argv.slice(2), deps);
   } catch (e) {
-    if (e instanceof Refusal) { console.error(e.message); process.exit(2); }
-    throw e;
+    if (
+      !(
+        e instanceof Refusal ||
+        e instanceof ConfigError ||
+        e instanceof RuntimeConfigError ||
+        e instanceof RuntimeChoiceError
+      )
+    )
+      throw e;
+    console.error(e.message);
+    code = 2;
+  } finally {
+    await hooksSettled();
+    await deps.usage.flush(2000);
   }
+  process.exit(code);
 }

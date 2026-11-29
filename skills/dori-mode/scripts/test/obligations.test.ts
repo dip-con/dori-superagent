@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readdirSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 
-import { ack, EYES, HOURGLASS, obligationsDir, obligationsTick, recordHandled, track, unacked } from "../src/ack.ts";
+import { ack, EYES, HOURGLASS, obligationsDir, recordHandled, track } from "../src/ack.ts";
+import { obligationsTick, unacked } from "../src/obligations.ts";
 import { MessengerError } from "../src/messenger/http.ts";
 import { withState } from "./fakes.ts";
 
@@ -11,7 +12,9 @@ const SEC = 1000;
 const MIN = 60 * SEC;
 const timers = { ackTimeoutSec: 120, handledTimeoutMin: 30 };
 let state: ReturnType<typeof withState>;
-beforeEach(() => { state = withState(); });
+beforeEach(() => {
+  state = withState();
+});
 afterEach(() => state.done());
 
 const fakeDiscord = (opts: { failReact?: string } = {}) => {
@@ -34,7 +37,9 @@ const fakeDiscord = (opts: { failReact?: string } = {}) => {
 
 test("a tracked message gets the hourglass, and ack swaps it for the eyes before recording the ack", async () => {
   const dc = fakeDiscord();
-  expect(await track(state.dir, dc, { channel: "11", message: "22", text: "please look" }, T0)).toBe("TRACKED 11 22 owner hourglass");
+  expect(await track(state.dir, dc, { channel: "11", message: "22", text: "please look" }, T0)).toBe(
+    "TRACKED 11 22 owner hourglass",
+  );
   expect([...dc.on]).toEqual([`11/22/${HOURGLASS}`]);
   expect(await ack(state.dir, dc, "11", "22", T0 + 30 * SEC)).toBe("ACKED 11 22");
   expect([...dc.on]).toEqual([`11/22/${EYES}`]);
@@ -59,14 +64,17 @@ test("UNACKED fires once after ackTimeoutSec, UNHANDLED once after handledTimeou
   await track(state.dir, undefined, { channel: "11", message: "44", source: "card" }, T0);
   expect(obligationsTick(state.dir, timers, T0 + 119 * SEC)).toEqual([]);
   const due = obligationsTick(state.dir, timers, T0 + 121 * SEC);
-  expect(due.map((l) => l.split(" ").slice(0, 4).join(" ")).sort()).toEqual(["UNACKED 11 22 owner", "UNACKED 11 44 card"]);
+  expect(due.map((l) => l.split(" ").slice(0, 4).join(" ")).sort()).toEqual([
+    "UNACKED 11 22 owner",
+    "UNACKED 11 44 card",
+  ]);
   expect(obligationsTick(state.dir, timers, T0 + 5 * MIN)).toEqual([]);
   await ack(state.dir, fakeDiscord(), "11", "22", T0 + 5 * MIN);
   recordHandled(state.dir, "11", "44", T0 + 6 * MIN, { reply: true });
   expect(obligationsTick(state.dir, timers, T0 + 34 * MIN)).toEqual([]);
   const late = obligationsTick(state.dir, timers, T0 + 35 * MIN);
   expect(late).toHaveLength(1);
-  expect(late[0]).toStartWith("UNHANDLED 11 22 owner 30m acked \"deploy it\"");
+  expect(late[0]).toStartWith('UNHANDLED 11 22 owner 30m acked "deploy it"');
   expect(obligationsTick(state.dir, timers, T0 + 60 * MIN)).toEqual([]);
 });
 
@@ -80,7 +88,8 @@ test("a receipt for a message nobody tracked is pruned a day after it was writte
   recordHandled(state.dir, "11", "55", T0, { reply: true });
   await track(state.dir, undefined, { channel: "11", message: "66" }, Date.now());
   const old = (Date.now() - 2 * 86_400_000) / 1000;
-  for (const name of readdirSync(obligationsDir(state.dir))) utimesSync(join(obligationsDir(state.dir), name), old, old);
+  for (const name of readdirSync(obligationsDir(state.dir)))
+    utimesSync(join(obligationsDir(state.dir), name), old, old);
   obligationsTick(state.dir, timers, Date.now());
   expect(readdirSync(obligationsDir(state.dir)).sort()).toEqual(["11-66.track.json"]);
 });

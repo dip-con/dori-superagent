@@ -1,12 +1,10 @@
-// Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/test/boot-monitors.test.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Use fork pane fakes and done-claimed completion without journal fixtures.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Manifest, type Monitor, monitorCleanup, readMonitorManifests } from "../src/boot-monitors.ts";
 import { reconcilePanes } from "../src/reconcile.ts";
-import { bootCheck } from "../src/boot.ts";
 import type { Lane, LaneStatus } from "../src/registry.ts";
-import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
+import { withState } from "./fakes.ts";
 
 const T0 = Date.parse("2026-01-01T12:00:00Z");
 
@@ -48,8 +46,8 @@ test("vanished, live and unassigned panes reconcile without mutating the lane re
   const before = JSON.stringify(lanes);
   // When reconciled against the live pane list.
   const result = reconcilePanes(lanes, [
-    { pane_id: "w2:p1", workspace_id: "w2" },
-    { pane_id: "w2:p2", workspace_id: "w2" },
+    { ref: { runtime: "herdr", id: "w2:p1", group: "w2" } },
+    { ref: { runtime: "herdr", id: "w2:p2", group: "w2" } },
   ]);
   // Then each lane is classified, unowned panes are listed, and the input is untouched.
   expect(result.lanes.map((l) => l.paneState)).toEqual(["vanished", "live", "unassigned"]);
@@ -57,8 +55,8 @@ test("vanished, live and unassigned panes reconcile without mutating the lane re
   expect(JSON.stringify(lanes)).toBe(before);
 });
 
-test("persistent watches on approved or closed lanes are proposed for cleanup while claims retain watches", () => {
-  // Given finished lanes, an unsettled claim and a non-persistent watch.
+test("persistent watches on closed or verified lanes become owner-scoped stop calls", () => {
+  // Given watches for closed, verified and still-claimed lanes, plus a non-persistent one.
   const lanes = [lane("closed", "closed"), lane("verified", "verified-done"), lane("claimed", "done-claimed")];
   const input = manifest([
     { command: "dori watch closed", monitorId: "mon_CLOSED" },
@@ -73,43 +71,6 @@ test("persistent watches on approved or closed lanes are proposed for cleanup wh
   expect(result[0]?.stop).toBe('kill_bash({"bash_id":"mon_CLOSED"})');
   expect(result[0]?.sessionId).toBe("owner");
   expect(result[0]?.metadata).toBe(input.path);
-});
-
-// Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/test/boot-metadata.test.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Assert fork metadata errors and expired-watch handling without worklog or report journals.
-test("malformed metadata is named without hiding other sessions' watches", () => {
-  const sessions = join(state.dir, "sessions");
-  const dir = join(sessions, "project", "extensions", "terminal");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "broken.json"), "{partial");
-  writeFileSync(join(dir, "null.json"), JSON.stringify({ version: 1, sessionId: "owner", monitors: [null] }));
-  writeFileSync(join(dir, "wrong-type.json"), JSON.stringify({ version: 1, sessionId: "owner", monitors: [{ command: 3 }] }));
-  writeFileSync(join(dir, "valid.json"), JSON.stringify(manifest([{ command: "dori watch closed" }]).data));
-  const read = readMonitorManifests(sessions);
-  expect(read.errors.sort()).toEqual(["broken.json", "null.json", "wrong-type.json"].map((name) => join(dir, name)));
-  expect(monitorCleanup([lane("closed", "closed")], read.manifests).map((m) => m.monitorId)).toEqual(["mon_FIXTURE"]);
-});
-
-test("boot distinguishes expired watches and only proposes stops for running watches", async () => {
-  const sessionsDir = join(state.dir, "sessions");
-  const dir = join(sessionsDir, "lead", "extensions", "terminal");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "owner.json"), JSON.stringify(manifest([
-    { command: "dori watch closed", monitorId: "mon_EXPIRED", expiresAt: T0 - 1 },
-    { command: "dori watch closed", monitorId: "mon_PAUSED", expiresAt: T0 + 1000, deliveryPaused: true, suspended: true },
-    { command: "dori watch closed", monitorId: "mon_LIVE", expiresAt: T0 + 1000 },
-  ]).data));
-  const world = newWorld();
-  const deps = depsFor(world, fakeClock(T0), state.dir, { sessionsDir });
-  await deps.registry.write(lane("closed", "closed"));
-  const result = await bootCheck(deps);
-  expect(result.lines).toContain("MONITORS cleanupCandidates=2 deliveryPaused=1 expired=1 (from metadata; liveness unverified)");
-  expect(result.lines.filter((l) => l.startsWith("STOP"))).toEqual([
-    'STOP in the owner session only: kill_bash({"bash_id":"mon_LIVE"})',
-    'STOP in the owner session only: kill_bash({"bash_id":"mon_PAUSED"})',
-  ]);
-  expect(result.lines.filter((l) => l.startsWith("EXPIRED")).map((l) => l.split(" ")[1])).toEqual(["closed"]);
-  expect(result.lines.some((l) => l.endsWith("suspended=true deliveryPaused=true"))).toBe(true);
-  expect(world.calls).toEqual([["herdr", "pane", "list"]]);
 });
 
 test("shared, prefix-matched, unknown and foreign-owner watches are preserved", () => {
@@ -161,6 +122,23 @@ test("a common-word key ties a watch to its lane only as a command or target tok
   ]);
 });
 
+test("a done journal qualifies a lane for cleanup on its own; halted does not", () => {
+  // Given two working lanes whose journals say done and halted.
+  const lanes = [
+    { ...lane("done-report"), reportState: "done" as const },
+    { ...lane("halted-report"), reportState: "halted" as const },
+  ];
+  // When cleanup candidates are computed.
+  const cleanup = monitorCleanup(lanes, [
+    manifest([
+      { command: "dori watch done-report", monitorId: "mon_DONE" },
+      { command: "dori watch halted-report", monitorId: "mon_HALTED" },
+    ]),
+  ]);
+  // Then only the done lane's watch is listed.
+  expect(cleanup.map((m) => m.monitorId)).toEqual(["mon_DONE"]);
+});
+
 test("metadata discovery reads only terminal JSON, never transcripts or nested state", () => {
   // Given a session directory with a transcript, nested state and one manifest.
   const root = join(state.dir, "sessions");
@@ -173,20 +151,4 @@ test("metadata discovery reads only terminal JSON, never transcripts or nested s
   const read = readMonitorManifests(root);
   expect(read.manifests.map((m) => m.path)).toEqual([join(terminal, "owner.json")]);
   expect(read.errors).toEqual([]);
-});
-
-test("a persisted null expiry denotes a nonexpiring persistent watch", async () => {
-  const sessionsDir = join(state.dir, "sessions");
-  const dir = join(sessionsDir, "lead", "extensions", "terminal");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "owner.json"), JSON.stringify({
-    version: 1, sessionId: "owner",
-    monitors: [{ monitorId: "mon_PERMANENT", sessionId: "owner", persistent: true, command: "dori watch closed", expiresAt: null }],
-  }));
-  const deps = depsFor(newWorld(), fakeClock(T0), state.dir, { sessionsDir });
-  await deps.registry.write(lane("closed", "closed"));
-  const result = await bootCheck(deps);
-  expect(result.exitCode).toBe(0);
-  expect(result.lines).toContain("MONITORS cleanupCandidates=1 deliveryPaused=0 expired=0 (from metadata; liveness unverified)");
-  expect(result.lines).toContain('STOP in the owner session only: kill_bash({"bash_id":"mon_PERMANENT"})');
 });

@@ -1,113 +1,201 @@
+import { existsSync } from "node:fs";
+
 import { fill } from "./config.ts";
 import type { FlowDeps } from "./done-flow.ts";
-import { launchScreen } from "./launch-finished.ts";
 import { checkPausedLane } from "./pause.ts";
-import { sendVerified } from "./panes.ts";
-import { type Lane, statusOf } from "./registry.ts";
-import { compactionFailed, laneSessionProgress } from "./session-reports.ts";
+import { runtimesOf } from "./run.ts";
+import { closedMeanwhile, readScreen, sendVerified } from "./sessions.ts";
+import { type Lane, sessionOf, statusOf } from "./registry.ts";
+import { type Progress, ReportError, reportLine, Reports } from "./reports.ts";
+import { anchoredReportLine, scrubForThread } from "./report-line.ts";
+import { Supervision, type SupervisionResult } from "./supervision.ts";
 
-export const lastReportLine = (screen: string, key: string): string | null => {
-  const grammar = new RegExp(`\\[REPORT\\] ${key.replace(/[.]/g, "\\.")} \\| (milestone|blocker|question|done) \\| (?!<what)\\S`);
-  const lines = screen.split("\n");
-  const at = lines.findLastIndex((l) => grammar.test(l));
-  if (at < 0) return null;
-  // The pane wraps a long report over several screen lines; keep reading until a blank line or the next block.
-  const first = lines[at]!;
-  const parts = [first.slice(first.indexOf("[REPORT]")).trim()];
-  for (const l of lines.slice(at + 1)) {
-    const t = l.trim();
-    if (!t || t.includes("[REPORT]") || /^[─━│╭╰❯>•\-]/.test(t)) break;
-    parts.push(t);
-  }
-  // A report typed inside a shell command ends at its closing quote; drop the command tail ("... && herdr pane send-keys ...").
-  return parts.join(" ").replace(/["']\s*(?:&&|\|\||;|\||\)).*$/, "").replace(/["'\])\s,]+$/, "");
+export type SweepAct = {
+  readonly kind:
+    | "nudged"
+    | "no-nudge"
+    | "posted"
+    | "no-report"
+    | "pending-report"
+    | "stale-report"
+    | "working-while-paused"
+    | "stalled"
+    | "journal-error"
+    | "blocked"
+    | "warning"
+    | "supervision-error";
+  readonly lane: string;
+  readonly detail: string;
 };
 
-export const scrubForThread = (line: string, home: string): string =>
-  line
-    .replace(/^\[REPORT\]\s*[^|]*\|\s*[^|]*\|\s*/, "")
-    .split(home).join("~")
-    .replace(/\/(Users|home|Volumes|private)\/\S+/g, "(local path)")
-    .replace(/\bw\w+:p\w+\b/g, "(pane)")
-    .replace(/`/g, "'")
-    .trim();
-
-export type SweepAct = { readonly kind: "nudged" | "no-nudge" | "posted" | "no-report" | "pending-report" | "stale-report" | "working-while-paused" | "stalled"; readonly lane: string; readonly detail: string };
-
-/** noNudge: report a due nudge as a NO-NUDGE line instead of sending it (redesign S9: the supervisor nudge policy sends).
- *  only: restrict the sweep to one lane key. */
-export type FreshnessOpts = { readonly noNudge?: boolean; readonly only?: string };
+/** noNudge: report a due nudge as one NO-NUDGE line per silence episode instead of sending it (the omocat supervisor
+ *  owns the nudge policy). only: sweep one lane key. */
+export type FreshnessOpts = { readonly noNudge?: boolean; readonly only?: string | undefined };
 
 const lastHeard = (lane: Lane): number => lane.lastReplyAt ?? Date.parse(lane.openedAt);
 
 export const freshnessTick = async (deps: FlowDeps, home: string, opts: FreshnessOpts = {}): Promise<SweepAct[]> => {
   const acts: SweepAct[] = [];
   const now = deps.clock.now();
-  for (const lane of await deps.registry.open()) {
+  const reports = new Reports(deps.config.stateDir);
+  const supervision = new Supervision({ ...deps, stateDir: deps.config.stateDir, reports }, deps.config.supervision);
+  for (const listed of await deps.registry.open()) {
+    if (opts.only && listed.key !== opts.only) continue;
+    // The open list is a snapshot: a lane closed since is skipped, and one closed while it is swept is closed again.
+    const lane = await deps.registry.read(listed.key);
+    if (lane === null || statusOf(lane) === "closed") continue;
+    try {
+      await sweepLane(lane);
+    } finally {
+      const swept = sessionOf(lane);
+      if (swept) await closedMeanwhile(deps, runtimesOf(deps), swept, lane.key);
+    }
+  }
+  return acts;
+
+  async function sweepLane(lane: Lane): Promise<void> {
     if (statusOf(lane) === "paused") {
       const checked = await checkPausedLane(deps, lane);
       if (checked && checked.lane.lastFreshnessNote !== "working-while-paused") {
         // Reported once per working stretch (the note clears when the lane goes idle), so the lead can ask; it stays paused.
         await deps.registry.write({ ...checked.lane, lastFreshnessNote: "working-while-paused" });
-        acts.push({ kind: "working-while-paused", lane: lane.key, detail: "paused lane is working on two ticks; left paused (resume is dori resume only)" });
+        acts.push({
+          kind: "working-while-paused",
+          lane: lane.key,
+          detail: "paused lane is working on two ticks; left paused (resume is dori resume only)",
+        });
       }
-      continue;
+      return;
     }
-    if (statusOf(lane) !== "working" || !lane.pane) continue;
-    if (opts.only && lane.key !== opts.only) continue;
-    const heard = lastHeard(lane);
+    const ref = sessionOf(lane);
+    if (statusOf(lane) !== "working" || !ref) return;
+    // Only launched lanes report through the journal; an adopted lane keeps the screen path even if a record exists.
+    let previous: Progress | null = null;
+    let progress: Progress | null = null;
+    let supervisedHung = false;
+    // The lane as last written here, so a later write keeps the recorded supervision error.
+    let latest: Lane = lane;
+    if (lane.reportProtocol === "jsonl-v1") {
+      try {
+        previous = reports.read(lane.key);
+        const screen = await readScreen(runtimesOf(deps), ref);
+        const lastQuestion = ref.runtime === "omo-host" ? reports.question(lane, screen, now) : lane.lastQuestion;
+        if (lastQuestion !== lane.lastQuestion) latest = { ...lane, lastQuestion };
+        if (latest !== lane) await deps.registry.write(latest);
+        let supervised: SupervisionResult | null = null;
+        try {
+          // A launched lane is supervised once its journal exists; without one there is no progress to judge.
+          if (existsSync(reports.path(lane.key))) supervised = await supervision.sweep(lane, screen);
+        } catch (error) {
+          // Supervision is advisory: its failure is printed once per reason, and the lane's reports still flow.
+          const detail = error instanceof Error ? error.message : String(error);
+          if (detail !== lane.lastSupervisionError) {
+            acts.push({ kind: "supervision-error", lane: lane.key, detail });
+            latest = { ...latest, lastSupervisionError: detail };
+            await deps.registry.write(latest);
+          }
+        }
+        if (supervised && lane.lastSupervisionError) {
+          latest = { ...latest, lastSupervisionError: undefined };
+          await deps.registry.write(latest);
+        }
+        for (const detail of supervised?.alerts ?? []) {
+          acts.push({
+            kind: supervised?.state === "blocked" ? "blocked" : supervised?.state === "stalled" ? "stalled" : "warning",
+            lane: lane.key,
+            detail,
+          });
+        }
+        // Only supervision's own hung result replaces the stall line below; a usage warning is not a stall.
+        supervisedHung = supervised?.hung ?? false;
+        progress = reports.observe(lane.key, screen, now, deps.config.nudgeAfterMin * 60_000, !supervised?.hung);
+      } catch (error) {
+        // One corrupt journal skips its own lane, printed once per error, and never ends the sweep for the others.
+        if (!(error instanceof ReportError)) throw error;
+        const note = `journal-error|${error.message}`;
+        if (note !== lane.lastFreshnessNote) {
+          acts.push({ kind: "journal-error", lane: lane.key, detail: error.message });
+          await deps.registry.write({ ...lane, lastFreshnessNote: note });
+        }
+        return;
+      }
+    }
+    if (progress?.state === "stalled" && previous?.state !== "stalled" && !supervisedHung) {
+      acts.push({ kind: "stalled", lane: lane.key, detail: progress.lastEvent.text });
+    }
+    if (progress?.state === "stalled") return;
+    // A blocker, question, halted or done lane is not nudged, but its report still reaches the thread.
+    const running = !progress || progress.state === "running";
+    const heard = Math.max(lastHeard(lane), progress?.lastReport ? Date.parse(progress.lastReport.at) : 0);
     const silentMin = Math.round((now - heard) / 60_000);
-    // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/reports.ts; reimplemented by dip-con.
-    // Check activity before either sending or proposing a nudge. A file report still avoids a screen read when no nudge is due.
-    const progress = deps.config.features.sessionReports ? await laneSessionProgress(deps.run, deps.config.sessionsDir, lane) : null;
-    const nudgeDue = silentMin >= deps.config.nudgeAfterMin && (lane.lastNudgeAt ?? 0) < heard;
-    const screen = !progress?.report || nudgeDue || compactionFailed(progress.activity) ? await launchScreen(deps, lane, 200) : "";
-    if (screen === null) continue;
-    if (compactionFailed(`${progress?.activity ?? ""}\n${screen}`)) {
-      acts.push({ kind: "stalled", lane: lane.key, detail: "compaction failed; no nudge sent or proposed" });
-      continue;
-    }
-    let current = lane;
-    if (silentMin >= deps.config.nudgeAfterMin && (current.lastNudgeAt ?? 0) < heard && opts.noNudge) {
-      // One NO-NUDGE line per silence episode (kept in its own field; lastFreshnessNote belongs to the report hold).
-      if ((current as Lane & { lastNudgeProposal?: number }).lastNudgeProposal !== heard) {
-        acts.push({ kind: "no-nudge", lane: lane.key, detail: `${silentMin} min silent: nudge due, not sent (--no-nudge) -> propose: bun ~/.omocat/sess.ts send ${lane.key} "<progress request>"` });
-        const proposed = current;
-        current = (await deps.registry.update(lane.key, (cur) => ({ ...(cur ?? proposed), lastNudgeProposal: heard }) as Lane)) ?? current;
+    let current = latest;
+    if (running && silentMin >= deps.config.nudgeAfterMin && (current.lastNudgeAt ?? 0) < heard && opts.noNudge) {
+      if (current.lastNudgeProposal !== heard) {
+        acts.push({
+          kind: "no-nudge",
+          lane: lane.key,
+          detail: `${silentMin} min silent: nudge due, not sent (--no-nudge)`,
+        });
+        current = { ...current, lastNudgeProposal: heard };
+        await deps.registry.write(current);
       }
-    } else if (silentMin >= deps.config.nudgeAfterMin && (current.lastNudgeAt ?? 0) < heard) {
-      // One id per silence episode: a retry of the same nudge never becomes a second message.
-      const delivery = await sendVerified(deps.run, deps.clock, lane.pane, `[LEAD] your work thread has had no update for ${silentMin} min. Post a 1-2 sentence progress line (done since last, next) and keep its status true.`, lane.key, `nudge:${lane.key}:h${heard}:1`);
-      const nudged = current;
-      current = (await deps.registry.update(lane.key, (cur) => ({ ...(cur ?? nudged), lastNudgeAt: now }))) ?? { ...current, lastNudgeAt: now };
+    } else if (running && silentMin >= deps.config.nudgeAfterMin && (current.lastNudgeAt ?? 0) < heard) {
+      const delivery = await sendVerified(
+        runtimesOf(deps),
+        deps.clock,
+        ref,
+        `[LEAD] your work thread has had no update for ${silentMin} min. Post a 1-2 sentence progress line (done since last, next) and keep its status true.`,
+      );
+      current = { ...current, lastNudgeAt: now };
+      await deps.registry.write(current);
       acts.push({ kind: "nudged", lane: lane.key, detail: `${silentMin} min silent, delivery ${delivery}` });
     }
     const hook = deps.config.hooks.threadReply;
-    if (silentMin >= deps.config.postAfterMin && hook && lane.thread !== "none" && (current.lastAutoReplyAt ?? 0) < heard) {
-      const fromSession = progress?.report ?? null;
-      const report = fromSession ?? lastReportLine(screen, lane.key);
-      // Two screen reads are a full loop interval apart: a screen line counts only once it is still there on the next
-      // tick. A session-file report is the whole argv the lane sent, so it needs no second look.
-      const seenBefore = fromSession ?? current.lastSeenReport;
-      const seen = report ?? undefined;
-      current = { ...current, lastSeenReport: seen };
+    // The post waits for the thread to be quiet, not the lane: a report resets the nudge clock only, so a lane that
+    // reports often still gets its latest report posted, at most once per postAfterMin.
+    const threadQuietMin = Math.round((now - Math.max(lastHeard(lane), lane.lastAutoReplyAt ?? 0)) / 60_000);
+    // A report stamped in the same millisecond as the last post still counts (<=); lastPostedReport stops a repeat.
+    if (
+      threadQuietMin >= deps.config.postAfterMin &&
+      hook &&
+      lane.thread !== "none" &&
+      (current.lastAutoReplyAt ?? 0) <= heard
+    ) {
+      // A journal report is durable, so it skips the two-tick hold; a screen-scraped line counts only once it is still
+      // there on the next tick (the two reads are a full loop interval apart).
+      const fromJournal = progress?.lastReport ? reportLine(progress.lastReport) : null;
+      const report =
+        fromJournal ??
+        (lane.reportProtocol === "jsonl-v1"
+          ? null
+          : anchoredReportLine(await readScreen(runtimesOf(deps), ref, 200), lane.key));
+      const seenBefore = current.lastSeenReport;
+      current = { ...current, lastSeenReport: report ?? undefined };
       let hold: { kind: SweepAct["kind"]; detail: string } | null = null;
-      if (!report) hold = { kind: "no-report", detail: "pane has no [REPORT] line" };
-      else if (report !== seenBefore) hold = { kind: "pending-report", detail: "a new [REPORT] line; posting once it holds on the next tick" };
-      else if (report === current.lastPostedReport) hold = { kind: "stale-report", detail: "the last [REPORT] line was already posted" };
+      if (!report)
+        hold = {
+          kind: "no-report",
+          detail: lane.reportProtocol === "jsonl-v1" ? "report journal has no report" : "pane has no [REPORT] line",
+        };
+      else if (!fromJournal && report !== seenBefore)
+        hold = { kind: "pending-report", detail: "a new [REPORT] line; posting once it holds on the next tick" };
+      else if (report === current.lastPostedReport)
+        hold = { kind: "stale-report", detail: "the last [REPORT] line was already posted" };
       if (hold) {
         const note = `${hold.kind}|${hold.detail}|${report ?? ""}`;
         if (note !== current.lastFreshnessNote) acts.push({ kind: hold.kind, lane: lane.key, detail: hold.detail });
-        const held = current;
-        await deps.registry.update(lane.key, (cur) => ({ ...(cur ?? held), lastSeenReport: seen, lastFreshnessNote: note }));
-        continue;
+        await deps.registry.write({ ...current, lastFreshnessNote: note });
+        return;
       }
       const text = `Progress (from the lane's last report): ${scrubForThread(report ?? "", home)}`;
       await deps.run(fill(hook, { thread: lane.thread, text, key: lane.key }));
-      const posted = current;
-      await deps.registry.update(lane.key, (cur) => ({ ...(cur ?? posted), lastSeenReport: seen, lastAutoReplyAt: now, lastPostedReport: report ?? undefined, lastFreshnessNote: undefined }));
+      await deps.registry.write({
+        ...current,
+        lastAutoReplyAt: now,
+        lastPostedReport: report ?? undefined,
+        lastFreshnessNote: undefined,
+      });
       acts.push({ kind: "posted", lane: lane.key, detail: text });
     }
   }
-  return acts;
 };

@@ -1,19 +1,26 @@
-// Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/reconcile.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Reconcile fork pane ids directly against herdr panes.
-import type { Pane } from "./panes.ts";
-import { type Lane, statusOf } from "./registry.ts";
+import { formatRef, type SessionInfo } from "../../../../src/runtime/types.ts";
+import { type Lane, sessionOf, statusOf } from "./registry.ts";
 
 export type PaneState = "live" | "vanished" | "unassigned";
 
-export const reconcilePanes = (lanes: readonly Lane[], panes: readonly Pane[]) => {
-  const live = new Set(panes.map((p) => p.pane_id));
-  const owned = new Set(lanes.filter((l) => statusOf(l) !== "closed").map((l) => l.pane));
+/** Each lane against the live sessions (live, vanished or never assigned), and the live sessions no open lane owns. */
+export const reconcilePanes = (
+  lanes: readonly Lane[],
+  sessions: readonly SessionInfo[],
+): { lanes: { key: string; status: string; pane: string | null; paneState: PaneState }[]; unregistered: string[] } => {
+  const live = new Set(sessions.map((s) => formatRef(s.ref)));
+  const refOf = (lane: Lane) => sessionOf(lane);
+  // A closed lane owns no pane: one left open by a failed close is unregistered, as in sync.
+  const registered = new Set(
+    lanes.flatMap((l) => (refOf(l) && statusOf(l) !== "closed" ? [formatRef(refOf(l)!)] : [])),
+  );
   return {
-    lanes: lanes.map((lane): { readonly key: string; readonly status: string; readonly pane: string | null; readonly paneState: PaneState } => ({
+    lanes: lanes.map((lane) => ({
       key: lane.key,
       status: statusOf(lane),
       pane: lane.pane ?? null,
-      paneState: !lane.pane ? "unassigned" : live.has(lane.pane) ? "live" : "vanished",
+      paneState: !refOf(lane) ? "unassigned" : live.has(formatRef(refOf(lane)!)) ? "live" : "vanished",
     })),
-    unregistered: panes.filter((p) => !owned.has(p.pane_id)).map((p) => p.pane_id),
+    unregistered: sessions.filter((s) => !registered.has(formatRef(s.ref))).map((s) => s.ref.id),
   };
 };

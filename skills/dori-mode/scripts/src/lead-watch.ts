@@ -1,11 +1,12 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { unacked } from "./ack.ts";
+import type { SessionRef } from "../../../../src/runtime/types.ts";
+import { unacked } from "./obligations.ts";
 import { type DoriConfig, fill } from "./config.ts";
-import { listPanes, readScreen } from "./panes.ts";
-import type { Clock, Runner } from "./run.ts";
+import { type ChosenRuntimes, type Clock, type Runner, runtimesOf } from "./run.ts";
 import { findSessionFile, procTable, readSessionTail, resolveSession } from "./session-id.ts";
+import { readScreen } from "./sessions.ts";
 
 /**
  * Watches the lead session itself, which no lane sweep covers: a lead that is paused (Esc), interrupted, stuck inside
@@ -16,19 +17,22 @@ export type LeadStateKind = "running" | "tool-wait" | "paused" | "interrupted" |
 export type LeadState = { readonly kind: LeadStateKind; readonly since: number };
 
 type Entry = Record<string, unknown>;
-const at = (e: Entry): number => Date.parse(String(e.timestamp ?? ""));
+const at = (e: Entry): number => Date.parse(String(e["timestamp"] ?? ""));
 
 export const leadStateFrom = (entries: readonly Entry[]): LeadState => {
-  const life = entries.findLast((e) => e.type === "custom" && e.customType === "session-lifecycle");
+  const life = entries.findLast((e) => e["type"] === "custom" && e["customType"] === "session-lifecycle");
   if (!life) return { kind: "unknown", since: Number.NaN };
-  const d = (life.data ?? {}) as { state?: string; interrupted?: boolean; since?: string };
+  const d = (life["data"] ?? {}) as { state?: string; interrupted?: boolean; since?: string };
   const since = Date.parse(d.since ?? "") || at(life);
   if (d.interrupted) return { kind: "interrupted", since };
   if (d.state === "paused") return { kind: "paused", since };
   if (d.state !== "running") return { kind: d.state ? "idle" : "unknown", since };
-  const msgs = entries.filter((e) => e.type === "message");
-  const last = msgs.at(-1)?.message as { role?: string; content?: unknown } | undefined;
-  const calls = last?.role === "assistant" && Array.isArray(last.content) && last.content.some((p: { type?: string }) => p.type === "toolCall");
+  const msgs = entries.filter((e) => e["type"] === "message");
+  const last = msgs.at(-1)?.["message"] as { role?: string; content?: unknown } | undefined;
+  const calls =
+    last?.role === "assistant" &&
+    Array.isArray(last.content) &&
+    last.content.some((p: { type?: string }) => p.type === "toolCall");
   return calls ? { kind: "tool-wait", since: at(msgs.at(-1)!) } : { kind: "running", since };
 };
 
@@ -37,14 +41,21 @@ export const PAUSED = /\bPaused\b.*\/resume\b/;
 
 /** The omo input line holds nothing the owner typed, so typing /resume cannot submit or mangle their text (from dev-bokdong/dori-mode, MIT). */
 export const emptyInput = (screen: string): boolean => {
-  const input = screen.split("\n").reverse().find((line) => line.trimStart().startsWith("\u276f"));
+  const input = screen
+    .split("\n")
+    .reverse()
+    .find((line) => line.trimStart().startsWith("\u276f"));
   return input !== undefined && input.trimStart().slice(1).trim() === "";
 };
 
 type Seen = { paused?: string; unread?: string; resumed?: string; proposed?: string };
 const seenFile = (stateDir: string): string => join(stateDir, "lead-watch.json");
 const loadSeen = (stateDir: string): Seen => {
-  try { return existsSync(seenFile(stateDir)) ? (JSON.parse(readFileSync(seenFile(stateDir), "utf8")) as Seen) : {}; } catch { return {}; }
+  try {
+    return existsSync(seenFile(stateDir)) ? (JSON.parse(readFileSync(seenFile(stateDir), "utf8")) as Seen) : {};
+  } catch {
+    return {};
+  }
 };
 const saveSeen = (stateDir: string, seen: Seen): void => {
   const tmp = `${seenFile(stateDir)}.${process.pid}.tmp`;
@@ -52,16 +63,27 @@ const saveSeen = (stateDir: string, seen: Seen): void => {
   renameSync(tmp, seenFile(stateDir));
 };
 
-export type LeadWatchDeps = { readonly config: DoriConfig; readonly run: Runner; readonly clock: Clock };
+export type LeadWatchDeps = {
+  readonly config: DoriConfig;
+  readonly run: Runner;
+  readonly clock: Clock;
+  readonly rts?: ChosenRuntimes;
+};
+
+/** The lead's session: `leadPane` on the lead's runtime (`leadRuntime`, else the default), as `dori boot` reads it. */
+const leadRef = (deps: LeadWatchDeps): SessionRef | undefined =>
+  deps.config.leadPane ? { runtime: runtimesOf(deps).lead.kind, id: deps.config.leadPane } : undefined;
 
 export const leadSessionFile = async (deps: LeadWatchDeps): Promise<string | undefined> => {
   const { config, run } = deps;
   if (config.leadSessionFile) return config.leadSessionFile;
-  if (!config.leadPane) return undefined;
-  const pane = (await listPanes(run)).find((p) => p.pane_id === config.leadPane);
-  if (!pane?.cwd) return undefined;
-  const hit = await resolveSession(pane.pane_id, pane.cwd, await procTable(run), { run, sessionsDir: config.sessionsDir });
-  return hit.id ? findSessionFile(config.sessionsDir, hit.id, pane.cwd) : undefined;
+  const ref = leadRef(deps);
+  if (!ref) return undefined;
+  const rts = runtimesOf(deps);
+  const cwd = (await rts.for(ref).probe(ref)).cwd;
+  if (!cwd) return undefined;
+  const hit = await resolveSession(ref, cwd, await procTable(run), { run, rts, sessionsDir: config.sessionsDir });
+  return hit.id ? findSessionFile(config.sessionsDir, hit.id, cwd) : undefined;
 };
 
 const STOPPED: ReadonlySet<LeadStateKind> = new Set(["paused", "interrupted"]);
@@ -84,28 +106,43 @@ export const leadWatchTick = async (deps: LeadWatchDeps, state: LeadState): Prom
   const sinceIso = Number.isFinite(state.since) ? new Date(state.since).toISOString() : "?";
   const pending = unacked(config.stateDir).filter((o) => now - o.at >= config.leadUnreadRestartMin * 60_000);
   if (STOPPED.has(state.kind) && now - state.since >= config.leadWatch.pausedMin * 60_000 && seen.paused !== episode) {
-    out.push(`LEAD_PAUSED ${state.kind} ${mins(now - state.since)}m since=${sinceIso} unacked=${unacked(config.stateDir).length}`);
+    out.push(
+      `LEAD_PAUSED ${state.kind} ${mins(now - state.since)}m since=${sinceIso} unacked=${unacked(config.stateDir).length}`,
+    );
     seen.paused = episode;
   }
   const oldest = pending[0];
   if (oldest && state.kind !== "running") {
     const key = `${oldest.channel}-${oldest.message}:${episode}`;
     if (seen.unread !== key) {
-      out.push(`LEAD_UNREAD ${state.kind} ${pending.length} oldest=${oldest.channel} ${oldest.message} ${mins(now - oldest.at)}m since=${sinceIso}`);
+      out.push(
+        `LEAD_UNREAD ${state.kind} ${pending.length} oldest=${oldest.channel} ${oldest.message} ${mins(now - oldest.at)}m since=${sinceIso}`,
+      );
       seen.unread = key;
     }
-    if (config.leadWatch.autoResume && STOPPED.has(state.kind) && config.leadPane && seen.resumed !== episode) {
+    const ref = leadRef(deps);
+    if (config.leadWatch.autoResume && STOPPED.has(state.kind) && ref && seen.resumed !== episode) {
       seen.resumed = episode;
-      const screen = await readScreen(run, config.leadPane, 40);
+      const rts = runtimesOf(deps);
+      const screen = await readScreen(rts, ref, 40);
       if (!PAUSED.test(screen)) out.push(`LEAD_RESUME_SKIPPED ${config.leadPane}: no Paused footer on screen`);
-      else if (!emptyInput(screen)) out.push(`LEAD_PAUSED_INPUT ${config.leadPane}: paused with text in its input; not typing`);
+      else if (!emptyInput(screen))
+        out.push(`LEAD_PAUSED_INPUT ${config.leadPane}: paused with text in its input; not typing`);
       else {
-        const sent = (await run(["herdr", "pane", "send-text", config.leadPane, "/resume"])).code === 0 && (await run(["herdr", "pane", "send-keys", config.leadPane, "enter"])).code === 0;
-        out.push(`LEAD_RESUMED ${config.leadPane} ${sent ? "sent" : "send-failed"}`);
+        const outcome = await rts.for(ref).deliver(ref, "/resume", { when: "any" });
+        out.push(
+          `LEAD_RESUMED ${config.leadPane} ${outcome.kind === "delivered" ? "sent" : `send-failed ${outcome.kind}`}`,
+        );
       }
     }
-    if (config.leadWatch.restartProposeMin > 0 && now - oldest.at >= config.leadWatch.restartProposeMin * 60_000 && seen.proposed !== key) {
-      out.push(`LEAD_RESTART_PROPOSED ${state.kind} oldest=${mins(now - oldest.at)}m: the lead has not read owner messages; restart it by hand (dori never restarts the lead)`);
+    if (
+      config.leadWatch.restartProposeMin > 0 &&
+      now - oldest.at >= config.leadWatch.restartProposeMin * 60_000 &&
+      seen.proposed !== key
+    ) {
+      out.push(
+        `LEAD_RESTART_PROPOSED ${state.kind} oldest=${mins(now - oldest.at)}m: the lead has not read owner messages; restart it by hand (dori never restarts the lead)`,
+      );
       seen.proposed = key;
     }
   }

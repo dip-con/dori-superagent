@@ -1,8 +1,8 @@
-// Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/boot-monitors.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Use fork lane completion statuses without report journals.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { type Lane, statusOf } from "./registry.ts";
+import type { ProgressState } from "./reports.ts";
 
 export type Monitor = {
   readonly monitorId?: string;
@@ -10,7 +10,7 @@ export type Monitor = {
   readonly persistent?: boolean;
   readonly suspended?: boolean;
   /** Epoch ms after which the runtime ends the watch on its own. */
-  readonly expiresAt?: number | null;
+  readonly expiresAt?: number;
   readonly deliveryPaused?: boolean;
   readonly description?: string;
   readonly command?: string;
@@ -21,6 +21,7 @@ export type Manifest = {
   readonly path: string;
   readonly data: { readonly version: number; readonly sessionId: string; readonly monitors: readonly Monitor[] };
 };
+export type BootLane = Lane & { readonly reportState?: ProgressState | undefined };
 export type Cleanup = {
   readonly monitorId: string;
   readonly sessionId: string;
@@ -32,8 +33,9 @@ export type Cleanup = {
   readonly expiresAt?: number;
   readonly stop: string;
 };
-// A claim still needs its watcher until settlement, even when a missing launch is informational.
-export const finished = (lane: Lane): boolean => ["closed", "verified-done"].includes(statusOf(lane));
+// The one definition of a finished lane, shared by the VANISHED filter and the cleanup check.
+export const finished = (lane: BootLane): boolean =>
+  ["closed", "verified-done"].includes(statusOf(lane)) || lane.reportState === "done";
 
 // Loose: any mention of a name, prose and paths included. Used only to keep a watch that might belong to an open lane.
 // A colon or a period next to the name is punctuation ("lane:api-release", "api-release.") unless the period joins
@@ -65,7 +67,7 @@ const tiedBy = (monitor: Monitor, lane: Lane): string | null => {
   return null;
 };
 
-export const monitorCleanup = (lanes: readonly Lane[], manifests: readonly Manifest[]): Cleanup[] => {
+export const monitorCleanup = (lanes: readonly BootLane[], manifests: readonly Manifest[]): Cleanup[] => {
   const cleanup: Cleanup[] = [];
   for (const { path, data } of manifests) {
     for (const monitor of data.monitors) {
@@ -102,7 +104,7 @@ const entries = (dir: string) => {
   try {
     return readdirSync(dir, { withFileTypes: true });
   } catch (e) {
-    if (e instanceof Error && "code" in e && e.code === "ENOENT") return [];
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw e;
   }
 };
@@ -118,16 +120,14 @@ export const readMonitorManifests = (
   try {
     for (const entry of entries(sessionsDir))
       if (entry.isDirectory()) dirs.add(join(sessionsDir, entry.name, "extensions", "terminal"));
-  } catch (e) {
-    if (!(e instanceof Error)) throw e;
+  } catch {
     errors.push(sessionsDir);
   }
   for (const dir of [...dirs].sort()) {
     let files: ReturnType<typeof entries>;
     try {
       files = entries(dir);
-    } catch (e) {
-      if (!(e instanceof Error)) throw e;
+    } catch {
       errors.push(dir);
       continue;
     }
@@ -135,21 +135,14 @@ export const readMonitorManifests = (
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       const path = join(dir, entry.name);
       try {
-        const data: unknown = JSON.parse(readFileSync(path, "utf8"));
-        if (typeof data !== "object" || data === null || !("version" in data) || data.version !== 1 ||
-          !("sessionId" in data) || typeof data.sessionId !== "string" ||
-          !("monitors" in data) || !Array.isArray(data.monitors) ||
-          !data.monitors.every((m: unknown): m is Monitor =>
-            typeof m === "object" && m !== null && !Array.isArray(m) &&
-            ["monitorId", "sessionId", "description", "command", "path", "target"].every((k) => !(k in m) || typeof Reflect.get(m, k) === "string") &&
-            ["persistent", "suspended", "deliveryPaused"].every((k) => !(k in m) || typeof Reflect.get(m, k) === "boolean") &&
-            (!("expiresAt" in m) || m.expiresAt === null || (typeof m.expiresAt === "number" && Number.isFinite(m.expiresAt) && Math.abs(m.expiresAt) <= 8.64e15)))) {
-          errors.push(path);
-          continue;
-        }
-        manifests.push({ path, data: { version: 1, sessionId: data.sessionId, monitors: data.monitors } });
-      } catch (e) {
-        if (!(e instanceof Error)) throw e;
+        const data = JSON.parse(readFileSync(path, "utf8")) as Manifest["data"];
+        if (data.version !== 1 || !Array.isArray(data.monitors) || typeof data.sessionId !== "string")
+          throw new Error("invalid monitor metadata");
+        // A null or non-object entry makes the whole file unreadable here, never a crash in the cleanup pass.
+        if (!data.monitors.every((m: unknown) => typeof m === "object" && m !== null && !Array.isArray(m)))
+          throw new Error("invalid monitor entry");
+        manifests.push({ path, data });
+      } catch {
         errors.push(path);
       }
     }

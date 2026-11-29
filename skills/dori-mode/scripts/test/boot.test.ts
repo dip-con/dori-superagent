@@ -1,127 +1,232 @@
-// Adapted from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/test/boot.test.ts (Sustainable Use License 1.0, see THIRD_PARTY/dori-superagent-LICENSE in dip-con/dori-superagent). Modified by dip-con: Cover fork read-only inventory and herdr CLI without Slack, worklog or journals.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bootCheck } from "../src/boot.ts";
-import type { Lane } from "../src/registry.ts";
-import { depsFor, fakeClock, newWorld, withState } from "./fakes.ts";
+import type { Manifest, Monitor } from "../src/boot-monitors.ts";
+import type { Lane, LaneStatus } from "../src/registry.ts";
+import { Reports } from "../src/reports.ts";
+import { Worklog } from "../src/worklog.ts";
+import { depsFor, fakeClock, newWorld, withState, type World } from "./fakes.ts";
 
 const T0 = Date.parse("2026-01-01T12:00:00Z");
-const SID = "0b1c2d3e-0000-4000-8000-00000000abcd";
-const lane: Lane = { key: "active", title: "active", pane: "w:p9", thread: "none", session: SID, brief: "/b.md", done: "closed a/b#1", openedAt: new Date(T0).toISOString() };
+
+const lane = (key: string, status: LaneStatus = "working", pane = `w1:${key}`): Lane => ({
+  key,
+  status,
+  pane,
+  title: key,
+  thread: "none",
+  brief: "/b.md",
+  done: "file /done.md",
+  openedAt: new Date(T0).toISOString(),
+});
+
+const launched = (key: string, status: LaneStatus = "working", pane = `w1:${key}`): Lane => ({
+  ...lane(key, status, pane),
+  reportProtocol: "jsonl-v1",
+});
+
+const manifest = (monitors: Monitor[]): Manifest => ({
+  path: "/fixture/extensions/terminal/owner.json",
+  data: {
+    version: 1,
+    sessionId: "owner",
+    monitors: monitors.map((m) => ({ sessionId: "owner", persistent: true, monitorId: "mon_FIXTURE", ...m })),
+  },
+});
+
 let state: ReturnType<typeof withState>;
-beforeEach(() => { state = withState(); });
+
+beforeEach(() => {
+  state = withState();
+});
+
 afterEach(() => state.done());
-const setup = () => {
-  const world = newWorld();
-  const deps = depsFor(world, fakeClock(T0), state.dir, { sessionsDir: join(state.dir, "sessions"), leadPane: "w:p1" });
-  return { world, deps };
+
+// Every directory and file under the state dir, with file bytes, so a created directory counts as a write too.
+const snapshot = (dir: string) =>
+  readdirSync(dir, { recursive: true, withFileTypes: true })
+    .map((e) => [
+      join(e.parentPath, e.name),
+      e.isFile() ? readFileSync(join(e.parentPath, e.name), "utf8") : e.isDirectory() ? "<dir>" : "<other>",
+    ])
+    .sort((a, b) => (a[0] ?? "").localeCompare(b[0] ?? ""));
+
+const bootDeps = (world: World, slack: () => Promise<{ userId: string; teamId: string } | null> = async () => null) => {
+  const sessionsDir = join(state.dir, "sessions");
+  const deps = depsFor(world, fakeClock(T0), state.dir, { sessionsDir, leadPane: "w2:p1" });
+  return { ...deps, reports: new Reports(state.dir), worklog: new Worklog(state.dir), slack, sessionsDir };
 };
-const snapshot = (dir: string) => readdirSync(dir, { recursive: true, withFileTypes: true }).map((e) => {
-  const path = join(e.parentPath, e.name);
-  return [path, statSync(path).mtimeMs, e.isFile() ? readFileSync(path, "utf8") : "<dir>"];
-});
 
-test("boot lists vanished open lanes with restart hints and preserves all state", async () => {
-  const { deps, world } = setup();
-  world.panes = [{ pane_id: "w:p1", workspace_id: "w" }, { pane_id: "w:p2", workspace_id: "w", agent_status: "working" }];
-  await deps.registry.write(lane);
-  await deps.registry.write({ ...lane, key: "live", pane: "w:p2", session: undefined });
+test("boot reports vanished panes, journals and stale watches, and writes nothing", async () => {
+  // Given a lane whose pane vanished, a live lane, a closed lane with a watch, and a halted journal.
+  const world = newWorld();
+  world.panes = [
+    { pane_id: "w2:p1", workspace_id: "w2" },
+    { pane_id: "w2:p2", workspace_id: "w2" },
+  ];
+  const deps = bootDeps(world, async () => ({ userId: "U_FIXTURE", teamId: "T_FIXTURE" }));
+  for (const l of [
+    launched("api-release", "working", "w1:p8"),
+    lane("live", "working", "w2:p2"),
+    lane("closed", "closed"),
+  ])
+    await deps.registry.write(l);
+  deps.reports.report("api-release", "halted", "work pushed, waiting for the owner", T0);
+  const terminal = join(deps.sessionsDir, "lead", "extensions", "terminal");
+  mkdirSync(terminal, { recursive: true });
+  writeFileSync(
+    join(terminal, "owner.json"),
+    JSON.stringify(manifest([{ command: "dori watch closed", monitorId: "mon_REALFIXTURE" }]).data),
+  );
   const before = snapshot(state.dir);
+  // When boot runs.
   const result = await bootCheck(deps);
-  expect(result.exitCode).toBe(0);
-  expect(result.lines).toContain(`VANISHED active pane=w:p9 status=working; registry and worktrees preserved; no relaunch; restart hint: omo --session ${SID}`);
-  expect(result.lines).toContain("DRIFT n=1 active");
-  expect(result.lines).toContain("OPEN n=2");
-  expect(result.lines).toContain("UNREGISTERED w:p1");
-  expect(result.lines.at(-1)).toBe("BOOT checked read-only; nothing restarted, written or stopped");
+  // Then every finding is printed, the vanished open lane fails the boot as drift, and no file changed.
+  expect(result.exitCode).toBe(1);
+  expect(result.lines).toContain("DRIFT n=1 api-release");
+  expect(result.lines).toContain(
+    "SLACK authenticated user=U_FIXTURE team=T_FIXTURE (auth.test only; inbox delivery unverified)",
+  );
+  expect(result.lines).toContain(
+    "VANISHED api-release pane=w1:p8 status=working; registry and worktrees preserved; no relaunch",
+  );
+  expect(result.lines).toContain("UNREGISTERED w2:p1");
+  expect(result.lines).toContain(
+    "REPORT api-release kind=halted at=2026-01-01T12:00:00.000Z state=halted registryStatus=working",
+  );
+  expect(result.lines).toContain('STOP in the owner session only: kill_bash({"bash_id":"mon_REALFIXTURE"})');
+  expect(result.lines.some((l) => l.startsWith("VANISHED closed"))).toBe(false);
   expect(snapshot(state.dir)).toEqual(before);
-  expect(world.calls).toEqual([["herdr", "pane", "list"]]);
+  expect(world.calls.every((c) => c[0] === "herdr" && c[1] === "pane" && ["list", "get"].includes(c[2] ?? ""))).toBe(
+    true,
+  );
 });
 
-test("boot with no lanes directory creates nothing", async () => {
-  const { deps } = setup();
+test("boot on a state dir with no lanes directory leaves it byte-identical", async () => {
+  // Given a state dir that has never held a lane.
+  const world = newWorld();
+  const deps = bootDeps(world);
   writeFileSync(join(state.dir, "messenger.json"), "{}");
   const before = snapshot(state.dir);
+  // When boot runs; then it finishes clean and creates no lanes directory or anything else.
   const result = await bootCheck(deps);
   expect(result.exitCode).toBe(0);
-  expect(result.lines).toContain("OPEN n=0");
   expect(snapshot(state.dir)).toEqual(before);
 });
 
-test("finished missing launches are informational while a claim still awaits settlement", async () => {
-  const { deps } = setup();
-  for (const status of ["closed", "done-claimed", "verified-done"] as const) await deps.registry.write({ ...lane, key: status, status });
+test("a closed lane owns no pane, so a pane left behind by a failed close is unregistered", async () => {
+  // Given a closed lane whose pane is still open, and a working lane on a live pane.
+  const world = newWorld();
+  world.panes = [
+    { pane_id: "w2:p1", workspace_id: "w2" },
+    { pane_id: "w2:p2", workspace_id: "w2" },
+    { pane_id: "w2:p3", workspace_id: "w2" },
+  ];
+  const deps = bootDeps(world);
+  await deps.registry.write(lane("gone", "closed", "w2:p3"));
+  await deps.registry.write(lane("current", "working", "w2:p2"));
+  // When boot runs; then the leftover pane is listed and only the open lane counts as registered.
   const result = await bootCheck(deps);
-  expect(result.lines.filter((l) => l.startsWith("INFO"))).toEqual([
-    "INFO closed finished (closed); pane/session absent",
-    "INFO done-claimed finished (done-claimed); pane/session absent",
-    "INFO verified-done finished (verified-done); pane/session absent",
-  ]);
-  expect(result.lines).toContain("DRIFT n=0");
-  expect(result.lines).toContain("OPEN n=1");
-  expect(result.lines.some((l) => l.startsWith("OPEN done-claimed status=done-claimed"))).toBe(true);
+  expect(result.lines).toContain("PANES lead=w2:p1 leadState=live registeredLive=1 vanished=0 unregistered=2");
+  expect(result.lines).toContain("UNREGISTERED w2:p1 w2:p3");
 });
 
-test("a failed pane list stays unknown and boot completes its remaining checks", async () => {
-  const { deps } = setup();
-  await deps.registry.write(lane);
-  const result = await bootCheck({ ...deps, run: async () => ({ code: 1, out: "", err: "server unavailable" }) });
-  expect(result.exitCode).toBe(1);
-  expect(result.lines).toContain("PANES unavailable (pane list failed)");
-  expect(result.lines.filter((l) => l.startsWith("VANISHED"))).toEqual([]);
-  expect(result.lines).toContain("OPEN n=1");
-  expect(result.lines.at(-1)).toBe("BOOT incomplete read-only; nothing restarted, written or stopped");
-});
-
-test("malformed lane files are named while healthy lanes are still inspected", async () => {
-  const { deps } = setup();
-  await deps.registry.write(lane);
+test("an unreadable lane file is named and the other lanes are still checked", async () => {
+  // Given a partial lane record next to a lane whose pane vanished.
+  const world = newWorld();
+  const deps = bootDeps(world);
+  await deps.registry.write(lane("healthy", "working", "w1:gone"));
   writeFileSync(deps.registry.path("broken"), "{partial");
-  writeFileSync(deps.registry.path("null"), "null");
+  writeFileSync(deps.registry.path("null-record"), "null");
+  // When boot runs; then the file is named, the healthy lane is still reported, and the run is incomplete.
   const result = await bootCheck(deps);
+  expect(result.lines).toContain(`REGISTRY unreadable ${deps.registry.path("broken")}`);
+  expect(result.lines).toContain(`REGISTRY unreadable ${deps.registry.path("null-record")}`);
+  expect(result.lines).toContain(
+    "VANISHED healthy pane=w1:gone status=working; registry and worktrees preserved; no relaunch",
+  );
+  expect(result.lines.at(-1)).toBe("BOOT incomplete read-only; nothing restarted, written or stopped");
   expect(result.exitCode).toBe(1);
-  expect(result.lines.filter((l) => l.startsWith("REGISTRY"))).toEqual([
-    `REGISTRY unreadable ${JSON.stringify(deps.registry.path("broken"))}`,
-    `REGISTRY unreadable ${JSON.stringify(deps.registry.path("null"))}`,
+});
+
+test("a lanes path that cannot be listed is named and the rest of boot still runs", async () => {
+  // Given a lanes path that is a file, not a directory.
+  const world = newWorld();
+  const deps = bootDeps(world);
+  writeFileSync(join(state.dir, "lanes"), "not a directory");
+  // When boot runs; then the registry is named unreadable and the later checks still print.
+  const result = await bootCheck(deps);
+  expect(result.lines).toContain(`REGISTRY unreadable ${join(state.dir, "lanes")}`);
+  expect(result.lines.some((l) => l.startsWith("MONITORS cleanupCandidates="))).toBe(true);
+  expect(result.exitCode).toBe(1);
+});
+
+test("a verified-done lane whose pane is gone is not flagged VANISHED", async () => {
+  // Given a verified-done lane and a working lane, both on panes that no longer exist.
+  const world = newWorld();
+  world.panes = [{ pane_id: "w2:p1", workspace_id: "w2" }];
+  const deps = bootDeps(world);
+  await deps.registry.write(lane("verified", "verified-done", "w1:p7"));
+  await deps.registry.write(lane("working", "working", "w1:p8"));
+  // When boot runs; then only the working lane is flagged.
+  const result = await bootCheck(deps);
+  expect(result.lines.filter((l) => l.startsWith("VANISHED"))).toEqual([
+    "VANISHED working pane=w1:p8 status=working; registry and worktrees preserved; no relaunch",
   ]);
-  expect(result.lines).toContain("DRIFT n=1 active");
+  expect(result.lines).toContain("PANES lead=w2:p1 leadState=live registeredLive=0 vanished=1 unregistered=1");
 });
 
-test("an unlistable lanes path is incomplete without aborting monitor inspection", async () => {
-  const { deps } = setup();
-  writeFileSync(deps.registry.dir, "not a directory");
+test("a journal-done lane whose pane is gone is finished in both checks: not VANISHED, and its watch is offered for cleanup", async () => {
+  // Given a working lane whose journal says done, on a pane that no longer exists, with a persistent watch naming it.
+  const world = newWorld();
+  world.panes = [{ pane_id: "w2:p1", workspace_id: "w2" }];
+  const deps = bootDeps(world);
+  await deps.registry.write(launched("reported", "working", "w1:p9"));
+  deps.reports.report("reported", "done", "finished", T0);
+  const terminal = join(deps.sessionsDir, "lead", "extensions", "terminal");
+  mkdirSync(terminal, { recursive: true });
+  writeFileSync(
+    join(terminal, "owner.json"),
+    JSON.stringify(manifest([{ command: "dori watch reported", monitorId: "mon_REPORTED" }]).data),
+  );
+  // When boot runs; then the lane is not flagged and its watch is a cleanup candidate.
   const result = await bootCheck(deps);
-  expect(result.exitCode).toBe(1);
-  expect(result.lines).toContain(`REGISTRY unreadable ${JSON.stringify(deps.registry.dir)}`);
-  expect(result.lines).toContain("MONITORS cleanupCandidates=0 deliveryPaused=0 expired=0 (from metadata; liveness unverified)");
+  expect(result.lines.some((l) => l.startsWith("VANISHED"))).toBe(false);
+  expect(result.lines).toContain("PANES lead=w2:p1 leadState=live registeredLive=0 vanished=0 unregistered=1");
+  expect(result.lines).toContain(
+    "MONITORS cleanupCandidates=1 deliveryPaused=0 expired=0 (from metadata; liveness unverified)",
+  );
+  expect(result.lines).toContain('STOP in the owner session only: kill_bash({"bash_id":"mon_REPORTED"})');
 });
 
-test("the real boot CLI reads current-session watch metadata and runs only read commands", async () => {
-  const { deps } = setup();
-  await deps.registry.write({ ...lane, status: "closed" });
-  const bin = join(state.dir, "bin");
-  const current = join(state.dir, "current", "extensions", "terminal");
-  const other = join(state.dir, "other", "extensions", "terminal");
-  for (const dir of [bin, current, other]) mkdirSync(dir, { recursive: true });
-  // A wire fake rejects every herdr action except the read-only pane list.
-  writeFileSync(join(bin, "herdr"), '#!/bin/sh\nif [ "$*" = "pane list" ]; then printf \'%s\\n\' \'{"result":{"panes":[]}}\'; else exit 99; fi\n');
-  chmodSync(join(bin, "herdr"), 0o700);
-  for (const [dir, id] of [[current, "mon_CURRENT"], [other, "mon_OTHER"]]) {
-    if (!dir || !id) throw new Error("invalid fixture");
-    writeFileSync(join(dir, "owner.json"), JSON.stringify({ version: 1, sessionId: "owner", monitors: [{ monitorId: id, sessionId: "owner", persistent: true, command: "dori watch active" }] }));
-  }
-  const configFile = join(state.dir, "config.json");
-  writeFileSync(configFile, JSON.stringify(deps.config));
-  const before = snapshot(state.dir);
-  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "boot"], {
-    env: { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0", PATH: bin, HOME: state.dir, DORI_CONFIG: configFile, DORI_STATE_DIR: state.dir, DORI_LEAD_PANE: "", PI_SESSION_DIR: join(state.dir, "current"), PI_SESSION_FILE: join(state.dir, "other/session.jsonl") },
-    stdout: "pipe", stderr: "pipe",
-  });
-  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  expect({ code, err }).toEqual({ code: 0, err: "" });
-  expect(out).toContain('STOP in the owner session only: kill_bash({"bash_id":"mon_CURRENT"})');
-  expect(out).toContain('STOP in the owner session only: kill_bash({"bash_id":"mon_OTHER"})');
-  expect(out).toEndWith("BOOT checked read-only; nothing restarted, written or stopped\n");
-  expect(snapshot(state.dir)).toEqual(before);
+test("a failed pane list stays unknown instead of declaring every lane vanished", async () => {
+  // Given herdr failing to list panes.
+  const world = newWorld();
+  const deps = bootDeps(world);
+  await deps.registry.write(lane("active"));
+  const failing = { ...deps, run: async () => ({ code: 1, out: "", err: "server not running" }) };
+  // When boot runs; then it is incomplete and no lane is called vanished.
+  const result = await bootCheck(failing);
+  expect(result.exitCode).toBe(1);
+  expect(result.lines).toContain("PANES unavailable (session list failed)");
+  expect(result.lines.some((line) => line.startsWith("VANISHED"))).toBe(false);
+});
+
+test("boot prints the runtime and where its choice came from as its first line", async () => {
+  const world = newWorld();
+  const deps = { ...bootDeps(world), env: { DORI_RUNTIME: "herdr" } };
+  const result = await bootCheck(deps);
+  expect(result.lines[0]).toBe("RUNTIME herdr (from env)");
+  expect(result.exitCode).toBe(0);
+});
+
+test("a runtime choice that fails is printed first as RUNTIME unavailable and fails boot", async () => {
+  const world = newWorld();
+  const deps = { ...bootDeps(world), env: { DORI_RUNTIME: "tmux" } };
+  const result = await bootCheck(deps);
+  expect(result.lines[0]).toStartWith("RUNTIME unavailable: ");
+  expect(result.lines[0]).toContain("tmux");
+  expect(result.exitCode).toBe(1);
+  expect(result.lines.at(-1)).toBe("BOOT incomplete read-only; nothing restarted, written or stopped");
 });

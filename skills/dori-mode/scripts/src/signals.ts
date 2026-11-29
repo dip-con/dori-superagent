@@ -3,171 +3,40 @@ import { isAbsolute, join } from "node:path";
 
 import { fetchHttp, type Http } from "./messenger/http.ts";
 import type { Runner } from "./run.ts";
+import { parseSignal, type Signal, SignalSyntaxError, splitDone } from "./signals-parse.ts";
 
 export type Check = { readonly signal: string; readonly ok: boolean; readonly detail: string };
 
-export type Signal =
-  | { readonly kind: "merged" | "closed"; readonly repo: string; readonly n: string }
-  | { readonly kind: "published"; readonly pkg: string; readonly version: string }
-  | { readonly kind: "command"; readonly argv: readonly string[]; readonly stdout?: RegExp }
-  | { readonly kind: "file"; readonly path: string; readonly sha256?: string; readonly json?: { readonly path: readonly (string | number)[]; readonly value: unknown } }
-  | { readonly kind: "url"; readonly url: string; readonly status: number; readonly body?: RegExp }
-  | { readonly kind: "gitlab-merged" | "gitlab-closed"; readonly repo: string; readonly n: string }
-  | { readonly kind: "deployed"; readonly app: string; readonly sha: string }
-  | { readonly kind: "approved"; readonly key: string };
+export type SignalIo = {
+  readonly http?: Http;
+  readonly cwd?: string;
+  readonly home?: string;
+  readonly gitlabHost?: string;
+  readonly deployHost?: string;
+  readonly deployStateDir?: string;
+};
 
-export type SignalIo = { readonly http?: Http; readonly cwd?: string; readonly home?: string; readonly gitlabHost?: string; readonly deployHost?: string; readonly deployStateDir?: string };
+export const approvalsDir = (): string =>
+  process.env["DORI_APPROVALS_DIR"] ?? join(homedir(), ".dori", "state", "approvals");
+const glab = (host: string, path: string): string[] => [
+  "env",
+  "GLAB_SEND_TELEMETRY=0",
+  "glab",
+  "api",
+  "--hostname",
+  host,
+  path,
+];
+const GITLAB_UNSET = "gitlabHost not set (~/.dori/config.json or DORI_GITLAB_HOST)";
 
 export const COMMAND_TIMEOUT_MS = 120_000;
 
-export const UNREADABLE = [
-  "unreadable signal; use one of:",
-  "merged <owner/repo>#N | closed <owner/repo>#N | published <pkg>@<version>",
-  'command ["argv","as","json"] [stdout~"regex"]',
-  'file <path> [sha256=<hex>] [json:.a.b=<json value>]',
-  'url <http(s) url> [status=200] [body~"regex"]',
-  "| merged gitlab:<group/repo>!N | closed gitlab:<group/repo>#N | deployed <app>@<sha> | approved <lane-key>",
-].join(" ");
-
-export class SignalSyntaxError extends Error {}
-
-const readJson = (s: string, i: number): { readonly value: unknown; readonly end: number } => {
-  const open = s[i];
-  let end = i;
-  if (open === '"') {
-    end++;
-    while (end < s.length && s[end] !== '"') end += s[end] === "\\" ? 2 : 1;
-    end++;
-  } else if (open === "[" || open === "{") {
-    let depth = 0;
-    for (; end < s.length; end++) {
-      const c = s[end];
-      if (c === '"') {
-        end++;
-        while (end < s.length && s[end] !== '"') end += s[end] === "\\" ? 2 : 1;
-      } else if (c === "[" || c === "{") depth++;
-      else if ((c === "]" || c === "}") && --depth === 0) break;
-    }
-    end++;
-  } else {
-    while (end < s.length && !/\s/.test(s[end] ?? "")) end++;
-  }
-  const text = s.slice(i, end);
+const publishedVersions = (out: string): unknown[] => {
   try {
-    return { value: JSON.parse(text), end };
+    return [JSON.parse(out)].flat();
   } catch {
-    if (open === '"' || open === "[" || open === "{") throw new SignalSyntaxError(`not valid JSON at "${text.slice(0, 40)}"`);
-    return { value: text, end };
+    return [];
   }
-};
-
-// Local signals (self-hosted GitLab, deploy-state host, lead approval). Hosts come from the config (gitlabHost, deployHost, deployStateDir).
-export const approvalsDir = (): string => process.env.DORI_APPROVALS_DIR ?? `${process.env.HOME}/.dori/state/approvals`;
-const glRef = (s: string): { readonly repo: string; readonly n: string } | null => {
-  const m = /gitlab:([\w.-]+(?:\/[\w.-]+)+?)[!#](\d+)\b/.exec(s);
-  return m?.[1] && m[2] ? { repo: m[1], n: m[2] } : null;
-};
-const glab = (host: string, path: string): string[] => ["env", "GLAB_SEND_TELEMETRY=0", "glab", "api", "--hostname", host, path];
-const GITLAB_UNSET = "gitlabHost not set (~/.dori/config.json or DORI_GITLAB_HOST)";
-
-export const splitDone = (done: string): string[] => {
-  const body = done.replace(/^Done\s*=\s*/i, "");
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < body.length; i++) {
-    const c = body[i];
-    if (c === '"') {
-      i++;
-      while (i < body.length && body[i] !== '"') i += body[i] === "\\" ? 2 : 1;
-    } else if (c === "[" || c === "{") depth++;
-    else if (c === "]" || c === "}") depth--;
-    else if (c === ";" && depth === 0) {
-      parts.push(body.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(body.slice(start));
-  return parts.map((p) => p.trim()).filter(Boolean);
-};
-
-type Opt = { readonly key: string; readonly op: "=" | "~"; readonly value: unknown };
-
-const readOptions = (s: string, i: number): Opt[] => {
-  const opts: Opt[] = [];
-  while (i < s.length) {
-    while (/\s/.test(s[i] ?? "")) i++;
-    if (i >= s.length) break;
-    const m = /^([a-z0-9_]+(?::[^=~\s]+)?)([=~])/i.exec(s.slice(i));
-    if (!m?.[1] || !m[2]) throw new SignalSyntaxError(`expected key=value or key~"regex" at "${s.slice(i, i + 30)}"`);
-    i += m[0].length;
-    const r = readJson(s, i);
-    opts.push({ key: m[1], op: m[2] as "=" | "~", value: r.value });
-    i = r.end;
-  }
-  return opts;
-};
-
-const regex = (o: Opt | undefined, what: string): RegExp | undefined => {
-  if (!o) return undefined;
-  if (o.op !== "~" || typeof o.value !== "string") throw new SignalSyntaxError(`${what} takes ~"regex"`);
-  try {
-    return new RegExp(o.value);
-  } catch {
-    throw new SignalSyntaxError(`${what}: invalid regex ${o.value}`);
-  }
-};
-
-const onlyKeys = (opts: readonly Opt[], allowed: (k: string) => boolean, kind: string) => {
-  const bad = opts.find((o) => !allowed(o.key));
-  if (bad) throw new SignalSyntaxError(`${kind}: unknown option ${bad.key}`);
-};
-
-export const parseSignal = (raw: string): Signal => {
-  const s = raw.trim();
-  const gl = glRef(s);
-  const glKind = /^(merged|closed)\s+gitlab:/i.exec(s)?.[1]?.toLowerCase();
-  if (gl && glKind) return { kind: glKind === "merged" ? "gitlab-merged" : "gitlab-closed", repo: gl.repo, n: gl.n };
-  const dep = /^deployed\s+([\w.-]+)@([0-9a-f]{7,40})\s*$/i.exec(s);
-  if (dep?.[1] && dep[2]) return { kind: "deployed", app: dep[1], sha: dep[2] };
-  const appr = /^approved\s+([a-z0-9][a-z0-9._-]{1,60})\s*$/i.exec(s);
-  if (appr?.[1]) return { kind: "approved", key: appr[1] };
-  const gh = /^(merged|closed)\s+([\w.-]+\/[\w.-]+)(?:#|\/(?:pull|issues)\/)(\d+)\s*$/i.exec(s);
-  if (gh?.[1] && gh[2] && gh[3]) return { kind: gh[1].toLowerCase() as "merged" | "closed", repo: gh[2], n: gh[3] };
-  const pub = /^published\s+(\S+)@(\S+)\s*$/i.exec(s);
-  if (pub?.[1] && pub[2]) return { kind: "published", pkg: pub[1], version: pub[2] };
-  const head = /^(command|file|url)\s+/i.exec(s);
-  if (!head?.[1]) throw new SignalSyntaxError(UNREADABLE);
-  const kind = head[1].toLowerCase();
-  const at = head[0].length;
-  if (kind === "command") {
-    if (s[at] !== "[") throw new SignalSyntaxError('command takes a JSON argv array, e.g. command ["bun","test"]');
-    const { value, end } = readJson(s, at);
-    if (!Array.isArray(value) || !value.length || !value.every((a) => typeof a === "string" && a.length > 0)) throw new SignalSyntaxError("command argv must be a non-empty array of non-empty strings");
-    const opts = readOptions(s, end);
-    onlyKeys(opts, (k) => k === "stdout", "command");
-    return { kind: "command", argv: value as string[], stdout: regex(opts.find((o) => o.key === "stdout"), "stdout") };
-  }
-  if (kind === "file") {
-    const pathTok = s[at] === '"' ? readJson(s, at) : { value: /^\S+/.exec(s.slice(at))?.[0] ?? "", end: at + (/^\S+/.exec(s.slice(at))?.[0].length ?? 0) };
-    if (typeof pathTok.value !== "string" || !pathTok.value) throw new SignalSyntaxError("file needs a path");
-    const opts = readOptions(s, pathTok.end);
-    onlyKeys(opts, (k) => k === "sha256" || k.startsWith("json:"), "file");
-    const sha = opts.find((o) => o.key === "sha256");
-    if (sha && (sha.op !== "=" || typeof sha.value !== "string" || !/^[0-9a-f]{64}$/i.test(sha.value))) throw new SignalSyntaxError("sha256= takes 64 hex characters");
-    const js = opts.find((o) => o.key.startsWith("json:"));
-    if (js && js.op !== "=") throw new SignalSyntaxError("json:<path> takes =<json value>");
-    const jsonPath = js ? js.key.slice(5).replace(/^\./, "").split(".").filter(Boolean).map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [];
-    if (js && !jsonPath.length) throw new SignalSyntaxError("json: needs a field path like json:.version");
-    return { kind: "file", path: pathTok.value, ...(sha ? { sha256: String(sha.value).toLowerCase() } : {}), ...(js ? { json: { path: jsonPath, value: js.value } } : {}) };
-  }
-  const urlTok = /^\S+/.exec(s.slice(at))?.[0] ?? "";
-  if (!/^https?:\/\/\S+$/i.test(urlTok)) throw new SignalSyntaxError("url needs an http(s) URL");
-  const opts = readOptions(s, at + urlTok.length);
-  onlyKeys(opts, (k) => k === "status" || k === "body", "url");
-  const st = opts.find((o) => o.key === "status");
-  if (st && (st.op !== "=" || !Number.isInteger(st.value))) throw new SignalSyntaxError("status= takes an integer");
-  return { kind: "url", url: urlTok, status: st ? Number(st.value) : 200, body: regex(opts.find((o) => o.key === "body"), "body") };
 };
 
 const resolvePath = (p: string, io: SignalIo): string => {
@@ -199,9 +68,20 @@ export const checkSignal = async (signal: string, run: Runner, io: SignalIo = {}
     case "gitlab-merged": {
       if (!io.gitlabHost) return { signal: s, ok: false, detail: GITLAB_UNSET };
       const r = await run(glab(io.gitlabHost, `projects/${encodeURIComponent(sig.repo)}/merge_requests/${sig.n}`));
-      const j = r.code === 0 ? (JSON.parse(r.out) as { state?: string; merge_commit_sha?: string | null; squash_commit_sha?: string | null }) : {};
+      const j =
+        r.code === 0
+          ? (JSON.parse(r.out) as {
+              state?: string;
+              merge_commit_sha?: string | null;
+              squash_commit_sha?: string | null;
+            })
+          : {};
       const sha = j.merge_commit_sha ?? j.squash_commit_sha ?? "";
-      return { signal: s, ok: j.state === "merged" && sha.length > 0, detail: j.state ? `${j.state} ${sha.slice(0, 10)}`.trim() : r.err || "no answer" };
+      return {
+        signal: s,
+        ok: j.state === "merged" && sha.length > 0,
+        detail: j.state ? `${j.state} ${sha.slice(0, 10)}`.trim() : r.err || "no answer",
+      };
     }
     case "gitlab-closed": {
       if (!io.gitlabHost) return { signal: s, ok: false, detail: GITLAB_UNSET };
@@ -210,22 +90,46 @@ export const checkSignal = async (signal: string, run: Runner, io: SignalIo = {}
       return { signal: s, ok: j.state === "closed", detail: j.state ?? (r.err || "no answer") };
     }
     case "deployed": {
-      if (!io.deployHost || !io.deployStateDir) return { signal: s, ok: false, detail: "deployHost/deployStateDir not set (~/.dori/config.json or DORI_DEPLOY_HOST, DORI_DEPLOY_STATE_DIR)" };
-      const r = await run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", io.deployHost, "cat", `${io.deployStateDir}/${sig.app}.sha`]);
+      if (!io.deployHost || !io.deployStateDir)
+        return {
+          signal: s,
+          ok: false,
+          detail: "deployHost/deployStateDir not set (~/.dori/config.json or DORI_DEPLOY_HOST, DORI_DEPLOY_STATE_DIR)",
+        };
+      const r = await run([
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        io.deployHost,
+        "cat",
+        `${io.deployStateDir}/${sig.app}.sha`,
+      ]);
       const live = r.code === 0 ? r.out.trim() : "";
       const ok = live.length >= 7 && (live.startsWith(sig.sha) || sig.sha.startsWith(live));
       return { signal: s, ok, detail: live ? `live ${live.slice(0, 10)}` : r.err || "no deploy state" };
     }
     case "approved": {
-      const f = Bun.file(`${approvalsDir()}/${sig.key}`);
+      const f = Bun.file(join(approvalsDir(), sig.key));
       const ok = await f.exists();
-      return { signal: s, ok, detail: ok ? `approved: ${(await f.text()).trim().slice(0, 120)}` : "not approved yet (lead writes the approval file)" };
+      return {
+        signal: s,
+        ok,
+        detail: ok
+          ? `approved: ${(await f.text()).trim().slice(0, 120)}`
+          : "not approved yet (lead writes the approval file)",
+      };
     }
     case "merged": {
       const r = await run(["gh", "pr", "view", sig.n, "--repo", sig.repo, "--json", "state,mergeCommit"]);
       const j = r.code === 0 ? (JSON.parse(r.out) as { state?: string; mergeCommit?: { oid?: string } | null }) : {};
       const sha = j.mergeCommit?.oid ?? "";
-      return { signal: s, ok: j.state === "MERGED" && sha.length > 0, detail: j.state ? `${j.state} ${sha.slice(0, 10)}`.trim() : r.err || "no answer" };
+      return {
+        signal: s,
+        ok: j.state === "MERGED" && sha.length > 0,
+        detail: j.state ? `${j.state} ${sha.slice(0, 10)}`.trim() : r.err || "no answer",
+      };
     }
     case "closed": {
       const r = await run(["gh", "issue", "view", sig.n, "--repo", sig.repo, "--json", "state"]);
@@ -234,13 +138,24 @@ export const checkSignal = async (signal: string, run: Runner, io: SignalIo = {}
     }
     case "published": {
       const r = await run(["npm", "view", `${sig.pkg}@${sig.version}`, "version", "--json"]);
-      const ok = r.code === 0 && r.out.replace(/"/g, "").trim() === sig.version;
-      return { signal: s, ok, detail: ok ? `registry has ${sig.pkg}@${sig.version}` : r.err || r.out || "not published" };
+      // npm 12 prints `version --json` as an array, older npm as a bare string.
+      const ok = r.code === 0 && publishedVersions(r.out).includes(sig.version);
+      return {
+        signal: s,
+        ok,
+        detail: ok ? `registry has ${sig.pkg}@${sig.version}` : r.err || r.out || "not published",
+      };
     }
     case "command": {
       const r = await run(sig.argv, { ...(io.cwd ? { cwd: io.cwd } : {}), timeoutMs: COMMAND_TIMEOUT_MS });
-      if (r.code !== 0) return { signal: s, ok: false, detail: `exit ${r.code}: ${short(r.err || r.out) || "no output"}` };
-      if (sig.stdout && !sig.stdout.test(r.out)) return { signal: s, ok: false, detail: `exit 0 but stdout does not match ${sig.stdout}: ${short(r.out) || "(empty)"}` };
+      if (r.code !== 0)
+        return { signal: s, ok: false, detail: `exit ${r.code}: ${short(r.err || r.out) || "no output"}` };
+      if (sig.stdout && !sig.stdout.test(r.out))
+        return {
+          signal: s,
+          ok: false,
+          detail: `exit 0 but stdout does not match ${sig.stdout}: ${short(r.out) || "(empty)"}`,
+        };
       return { signal: s, ok: true, detail: sig.stdout ? `exit 0, stdout matches ${sig.stdout}` : "exit 0" };
     }
     case "file": {
@@ -249,7 +164,8 @@ export const checkSignal = async (signal: string, run: Runner, io: SignalIo = {}
       if (!(await f.exists())) return { signal: s, ok: false, detail: `missing: ${path}` };
       if (sig.sha256) {
         const got = new Bun.CryptoHasher("sha256").update(await f.arrayBuffer()).digest("hex");
-        if (got !== sig.sha256) return { signal: s, ok: false, detail: `sha256 ${got.slice(0, 12)}… != ${sig.sha256.slice(0, 12)}…` };
+        if (got !== sig.sha256)
+          return { signal: s, ok: false, detail: `sha256 ${got.slice(0, 12)}… != ${sig.sha256.slice(0, 12)}…` };
       }
       if (sig.json) {
         let parsed: unknown;
@@ -261,9 +177,18 @@ export const checkSignal = async (signal: string, run: Runner, io: SignalIo = {}
         const hit = dig(parsed, sig.json.path);
         const want = JSON.stringify(sig.json.value);
         if (!hit.found) return { signal: s, ok: false, detail: `no field .${sig.json.path.join(".")}` };
-        if (JSON.stringify(hit.value) !== want) return { signal: s, ok: false, detail: `.${sig.json.path.join(".")} is ${short(JSON.stringify(hit.value))}, want ${want}` };
+        if (JSON.stringify(hit.value) !== want)
+          return {
+            signal: s,
+            ok: false,
+            detail: `.${sig.json.path.join(".")} is ${short(JSON.stringify(hit.value))}, want ${want}`,
+          };
       }
-      return { signal: s, ok: true, detail: `present${sig.sha256 ? ", sha256 matches" : ""}${sig.json ? `, .${sig.json.path.join(".")} matches` : ""}` };
+      return {
+        signal: s,
+        ok: true,
+        detail: `present${sig.sha256 ? ", sha256 matches" : ""}${sig.json ? `, .${sig.json.path.join(".")} matches` : ""}`,
+      };
     }
     case "url": {
       let res: { readonly status: number; readonly body: string };
@@ -272,8 +197,10 @@ export const checkSignal = async (signal: string, run: Runner, io: SignalIo = {}
       } catch (e) {
         return { signal: s, ok: false, detail: `request failed: ${short(String(e))}` };
       }
-      if (res.status !== sig.status) return { signal: s, ok: false, detail: `status ${res.status}, want ${sig.status}` };
-      if (sig.body && !sig.body.test(res.body)) return { signal: s, ok: false, detail: `status ${res.status} but body does not match ${sig.body}` };
+      if (res.status !== sig.status)
+        return { signal: s, ok: false, detail: `status ${res.status}, want ${sig.status}` };
+      if (sig.body && !sig.body.test(res.body))
+        return { signal: s, ok: false, detail: `status ${res.status} but body does not match ${sig.body}` };
       return { signal: s, ok: true, detail: `status ${res.status}${sig.body ? ", body matches" : ""}` };
     }
   }

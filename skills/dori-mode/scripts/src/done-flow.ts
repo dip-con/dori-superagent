@@ -1,11 +1,14 @@
 import { existsSync } from "node:fs";
 
 import { type DoriConfig, fill } from "./config.ts";
-import { type Lane, type Registry, statusOf, withStatus } from "./registry.ts";
-import { type Clock, iso, type Runner } from "./run.ts";
-import { paneNotFound, sendVerified } from "./panes.ts";
-import { launchFinished } from "./launch-finished.ts";
+import { AGENT_SESSION_KINDS, type SessionRef } from "../../../../src/runtime/types.ts";
+import { type Lane, type Registry, sessionOf, statusOf, withStatus } from "./registry.ts";
+import { type ChosenRuntimes, type Clock, iso, type Runner, runtimesOf } from "./run.ts";
+import { sendVerified } from "./sessions.ts";
 import { checkDone, type SignalIo } from "./signals.ts";
+import { laneProcesses, stopLeftovers } from "./lane-processes.ts";
+import { Supervision } from "./supervision.ts";
+import { Lessons, type LessonInput } from "./lessons.ts";
 
 export type FlowDeps = {
   readonly run: Runner;
@@ -14,30 +17,56 @@ export type FlowDeps = {
   readonly config: DoriConfig;
   readonly exists?: (path: string) => boolean;
   readonly signalIo?: SignalIo;
+  /** The session runtimes; built from `run`, `clock` and `config.runtime` when absent. */
+  readonly rts?: ChosenRuntimes;
+  /** The environment the runtimes are chosen from and run with; process.env when absent. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
 };
 
-const signalIo = (deps: FlowDeps, lane: Lane): SignalIo => ({ cwd: lane.cwd ?? deps.config.defaultCwd, gitlabHost: deps.config.gitlabHost, deployHost: deps.config.deployHost, deployStateDir: deps.config.deployStateDir, ...deps.signalIo });
+const signalIo = (deps: FlowDeps, lane: Lane): SignalIo => ({
+  cwd: lane.cwd ?? deps.config.defaultCwd,
+  ...deps.signalIo,
+});
 
 const windowMs = (deps: FlowDeps): number => deps.config.closeAfterMin * 60_000;
 
 export const claimDone = async (deps: FlowDeps, lane: Lane, evidence: string): Promise<string> => {
   const at = iso(deps.clock);
-  await deps.registry.update(lane.key, (cur) => withStatus(cur ?? lane, "done-claimed", evidence, at, { claim: { at, evidence, emitted: false } }));
-  if (lane.pane) {
+  await deps.registry.write(
+    withStatus(lane, "done-claimed", evidence, at, { claim: { at, evidence, emitted: false } }),
+  );
+  const ref = sessionOf(lane);
+  if (ref) {
     const closesAt = new Date(deps.clock.now() + windowMs(deps)).toISOString().slice(11, 16);
-    await sendVerified(deps.run, deps.clock, lane.pane, `[LEAD] done claim recorded for ${lane.key}: this lane closes automatically at ${closesAt}Z (${deps.config.closeAfterMin} minutes) unless the lead objects with reasons. Stay idle until then; an objection arrives here as [LEAD] not done.`, lane.key);
+    await sendVerified(
+      runtimesOf(deps),
+      deps.clock,
+      ref,
+      `[LEAD] done claim recorded for ${lane.key}: this lane closes automatically at ${closesAt}Z (${deps.config.closeAfterMin} minutes) unless the lead objects with reasons. Stay idle until then; an objection arrives here as [LEAD] not done.`,
+    );
   }
   return `LANE_DONE_CLAIMED ${lane.key} ${lane.pane ?? "-"} ${evidence}`;
 };
 
 export const objectDone = async (deps: FlowDeps, lane: Lane, reasons: readonly string[]): Promise<string> => {
   const at = iso(deps.clock);
-  await deps.registry.update(lane.key, (cur) => withStatus(cur ?? lane, "not-done", reasons.join("; "), at, { objection: { at, reasons } }));
-  if (lane.pane) await sendVerified(deps.run, deps.clock, lane.pane, `[LEAD] not done: ${reasons.join("; ")}; keep working, claim again when fixed`, lane.key);
+  await deps.registry.write(withStatus(lane, "not-done", reasons.join("; "), at, { objection: { at, reasons } }));
+  const ref = sessionOf(lane);
+  if (ref)
+    await sendVerified(
+      runtimesOf(deps),
+      deps.clock,
+      ref,
+      `[LEAD] not done: ${reasons.join("; ")}; keep working, claim again when fixed`,
+    );
   return `LANE_NOT_DONE ${lane.key} ${reasons.join("; ")}`;
 };
 
-export const discoverWorktrees = async (lane: Lane, run: Runner, extraRoots: readonly string[] = []): Promise<string[]> => {
+export const discoverWorktrees = async (
+  lane: Lane,
+  run: Runner,
+  extraRoots: readonly string[] = [],
+): Promise<string[]> => {
   const found = new Set<string>(lane.worktrees ?? []);
   const ours = (name: string) => name === lane.key || name.startsWith(`${lane.key}-`);
   for (const root of new Set([lane.cwd ?? "", ...extraRoots].filter(Boolean))) {
@@ -46,7 +75,12 @@ export const discoverWorktrees = async (lane: Lane, run: Runner, extraRoots: rea
     let path = "";
     for (const line of r.out.split("\n")) {
       if (line.startsWith("worktree ")) path = line.slice(9);
-      else if (line.startsWith("branch ") && path !== root && (ours(line.split("/").pop() ?? "") || ours(path.split("/").pop() ?? ""))) found.add(path);
+      else if (
+        line.startsWith("branch ") &&
+        path !== root &&
+        (ours(line.split("/").pop() ?? "") || ours(path.split("/").pop() ?? ""))
+      )
+        found.add(path);
     }
   }
   return [...found];
@@ -55,10 +89,22 @@ export const discoverWorktrees = async (lane: Lane, run: Runner, extraRoots: rea
 export const unpushedWork = async (deps: FlowDeps, lane: Lane): Promise<string[]> => {
   const exists = deps.exists ?? existsSync;
   const reasons: string[] = [];
-  for (const wt of await discoverWorktrees(lane, deps.run, [deps.config.defaultCwd])) {
+  // A lane that works directly in its cwd has no worktree of its own, and discoverWorktrees only
+  // returns worktrees named after the lane key — so that lane used to be checked nowhere and its
+  // uncommitted changes passed the close. When the lane does have its own worktree its work is
+  // there, and cwd holds the human's checkout, which the lane must not be blocked on.
+  const owned = await discoverWorktrees(lane, deps.run, [deps.config.defaultCwd]);
+  const roots = owned.length ? owned : [lane.cwd ?? deps.config.defaultCwd];
+  for (const wt of roots) {
     if (!exists(wt)) continue;
-    // Untracked files count as unpushed: `git worktree remove` would delete them with the worktree.
-    const dirty = await deps.run(["git", "-C", wt, "status", "--porcelain"]);
+    // A fallback cwd that is not a git checkout has nothing to push; it must not be reported as unreadable
+    // git state, which would hide the real objection underneath it. A worktree the lane owns is always
+    // checked: if its git state cannot be read, that blocks the close (#42).
+    if (!owned.length) {
+      const inside = await deps.run(["git", "-C", wt, "rev-parse", "--is-inside-work-tree"]);
+      if (inside.code !== 0 || inside.out.trim() !== "true") continue;
+    }
+    const dirty = await deps.run(["git", "-C", wt, "status", "--porcelain", "--untracked-files=no"]);
     const ahead = await deps.run(["git", "-C", wt, "rev-list", "--count", "HEAD", "--not", "--remotes"]);
     if (dirty.code !== 0 || ahead.code !== 0) reasons.push(`unpushed work in ${wt} (git state unreadable)`);
     else if (dirty.out.trim() || Number(ahead.out.trim()) > 0) reasons.push(`unpushed work in ${wt}`);
@@ -66,57 +112,91 @@ export const unpushedWork = async (deps: FlowDeps, lane: Lane): Promise<string[]
   return reasons;
 };
 
-export const closeLane = async (deps: FlowDeps, lane: Lane, note: string): Promise<{ readonly closed: boolean; readonly lines: string[] }> => {
+export const closeLane = async (
+  deps: FlowDeps,
+  lane: Lane,
+  note: string,
+  lesson?: Pick<LessonInput, "rule" | "evidence">,
+): Promise<{ readonly closed: boolean; readonly lines: string[] }> => {
   const exists = deps.exists ?? existsSync;
   const checks = await checkDone(lane.done, deps.run, signalIo(deps, lane));
   const lines = checks.map((c) => `SIGNAL ${c.ok ? "OK " : "NOT"} ${c.signal} -> ${c.detail}`);
-  if (checks.some((c) => !c.ok)) return { closed: false, lines: [...lines, `REFUSED ${lane.key}: a Done signal is not live`] };
-  const cleanup: string[] = [];
-  // Worktrees go first: if one cannot be removed, the lane and its pane stay so the work is still reachable.
-  const root = lane.cwd ?? deps.config.defaultCwd;
-  for (const wt of (await discoverWorktrees(lane, deps.run, [deps.config.defaultCwd])).filter(exists)) {
-    const r = await deps.run(["git", "-C", root, "worktree", "remove", wt]);
-    if (r.code !== 0) return { closed: false, lines: [...lines, ...cleanup.map((c) => `CLEANUP ${c}`), `REFUSED ${lane.key}: worktree ${wt} not removed (${r.err.slice(0, 120)}); lane and pane kept`] };
-    cleanup.push(`worktree ${wt} removed`);
+  if (checks.some((c) => !c.ok))
+    return { closed: false, lines: [...lines, `REFUSED ${lane.key}: a Done signal is not live`] };
+  // Cost is recorded on a best-effort basis: a failing hook is printed and never keeps a verified lane open.
+  try {
+    const cost = await new Supervision({ ...deps, stateDir: deps.config.stateDir }, deps.config.supervision).close(
+      lane,
+    );
+    if (cost) lines.push(`COST ${lane.key} tokens=${cost.tokens ?? "unknown"} costUsd=${cost.costUsd ?? "unknown"}`);
+  } catch (error) {
+    lines.push(`COST ${lane.key} not recorded: ${error instanceof Error ? error.message : String(error)}`);
   }
+  const cleanup: string[] = [];
   const hook = deps.config.hooks.threadDone;
   if (hook && lane.thread !== "none") {
     const r = await deps.run(fill(hook, { thread: lane.thread, text: note, key: lane.key }));
     cleanup.push(r.code === 0 ? "thread marked done" : `thread hook failed: ${r.err.slice(0, 160)}`);
   }
-  // Concept from sisyphuslabs/dori-superagent@49fba4d skills/dori-mode/scripts/src/launch-finished.ts; reimplemented by dip-con.
-  const kind = lane.tab ? "tab" : "pane";
-  const target = lane.tab ?? lane.pane;
-  if (target) {
-    const result = await deps.run(["herdr", kind, "close", target]);
-    cleanup.push(result.code === 0 ? `${kind} ${target} closed` : paneNotFound(result) && launchFinished(lane) ? `${kind} ${target} already gone (finished)` : `${kind} ${target} not closed`);
+  const ref = sessionOf(lane);
+  if (ref) {
+    const procs = await laneProcesses(runtimesOf(deps), deps.run, ref);
+    const closed = await closeSession(deps, ref);
+    cleanup.push(closed);
+    if (!closed.endsWith("not closed")) cleanup.push(await stopLeftovers(deps.run, procs));
+  }
+  const root = lane.cwd ?? deps.config.defaultCwd;
+  for (const wt of (await discoverWorktrees(lane, deps.run, [deps.config.defaultCwd])).filter(exists)) {
+    const r = await deps.run(["git", "-C", root, "worktree", "remove", wt]);
+    cleanup.push(r.code === 0 ? `worktree ${wt} removed` : `worktree ${wt} kept: ${r.err.slice(0, 120)}`);
   }
   const at = iso(deps.clock);
   const receipt = { checks, note, cleanup };
-  await deps.registry.update(lane.key, (cur) => withStatus(cur ?? lane, "closed", note, at, { closedAt: at, receipt }));
+  await deps.registry.write(withStatus(lane, "closed", note, at, { closedAt: at, receipt }));
+  // A host session is resumed by any read that names it, so one read between its close and this write (a launch's
+  // startup check) brings it back: close it once more now that every reader sees the lane closed.
+  if (ref && AGENT_SESSION_KINDS.has(ref.runtime)) await closeSession(deps, ref);
+  if (lesson) {
+    try {
+      const added = new Lessons(deps.config.stateDir).add({ ...lesson, lane: lane.key, cwd: root }, deps.clock.now());
+      lines.push(`LESSON ${added.id}`);
+    } catch (error) {
+      // Lesson capture is optional; report failure without undoing a completed close.
+      lines.push(`LESSON_WARNING ${lane.key}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   return { closed: true, lines: [...lines, `CLOSED ${lane.key} ${JSON.stringify(receipt)}`] };
 };
 
+/** Closes the lane's tab when it has one, else its session; a failed close is named in the receipt, never thrown. */
+const closeSession = async (deps: FlowDeps, ref: SessionRef): Promise<string> => {
+  const what = ref.container ? `tab ${ref.container}` : `pane ${ref.id}`;
+  try {
+    await runtimesOf(deps)
+      .for(ref)
+      .close(ref, ref.container ? "container" : "session");
+    return `${what} closed`;
+  } catch {
+    return `${what} not closed`;
+  }
+};
+
 const settle = async (deps: FlowDeps, lane: Lane, evidence: string): Promise<string> => {
-  const claimAt = lane.claim?.at;
   const blocked = await unpushedWork(deps, lane);
   if (blocked.length) return objectDone(deps, lane, blocked);
-  const failing = (await checkDone(lane.done, deps.run, signalIo(deps, lane))).filter((c) => !c.ok).map((c) => `${c.signal} -> ${c.detail}`);
+  const failing = (await checkDone(lane.done, deps.run, signalIo(deps, lane)))
+    .filter((c) => !c.ok)
+    .map((c) => `${c.signal} -> ${c.detail}`);
   if (failing.length) return objectDone(deps, lane, failing);
-  const at = iso(deps.clock);
-  // Verified only if the claim being settled is still the current one: an objection or a newer claim made meanwhile wins.
-  let superseded = false;
-  const verified = (await deps.registry.update(lane.key, (cur) => {
-    const now = cur ?? lane;
-    if (statusOf(now) !== "done-claimed" || now.claim?.at !== claimAt) {
-      superseded = true;
-      return now;
-    }
-    return withStatus(now, "verified-done", "Done signals read back live", at);
-  })) ?? lane;
-  if (superseded) return `LANE_SETTLE_SKIPPED ${lane.key} the claim of ${claimAt ?? "?"} was superseded (status ${statusOf(verified)}, claim ${verified.claim?.at ?? "none"})`;
+  const verified = withStatus(lane, "verified-done", "Done signals read back live", iso(deps.clock));
+  await deps.registry.write(verified);
   const result = await closeLane(deps, verified, `Done: ${evidence}`);
-  if (!result.closed) return objectDone(deps, (await deps.registry.read(lane.key)) ?? verified, result.lines.filter((l) => l.startsWith("SIGNAL NOT")));
+  if (!result.closed)
+    return objectDone(
+      deps,
+      (await deps.registry.read(lane.key)) ?? verified,
+      result.lines.filter((l) => l.startsWith("SIGNAL NOT")),
+    );
   return `LANE_CLOSED ${lane.key} ${result.lines.at(-1)?.split(" ").slice(2).join(" ") ?? ""}`;
 };
 
@@ -128,7 +208,8 @@ export const watchTick = async (deps: FlowDeps): Promise<string[]> => {
     const claim = listed.claim;
     if (!claim.emitted) {
       out.push(`LANE_DONE_CLAIMED ${lane.key} ${lane.pane ?? "-"} ${claim.evidence}`);
-      lane = (await deps.registry.update(lane.key, (cur) => ({ ...(cur ?? lane), claim: { ...claim, emitted: true } }))) ?? lane;
+      lane = { ...lane, claim: { ...claim, emitted: true } };
+      await deps.registry.write(lane);
     }
     if (deps.clock.now() - Date.parse(claim.at) < windowMs(deps)) continue;
     out.push(await settle(deps, lane, claim.evidence));
