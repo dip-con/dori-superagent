@@ -55,6 +55,8 @@ const runner =
   };
 const cfg = (patch: Partial<DoriConfig> = {}): DoriConfig => ({
   ...defaultConfig("/home/test"),
+  // Pinned so the choice never falls through to PATH detection or the real ~/.dori/config.json (CI has neither).
+  runtime: "herdr",
   stateDir: state.dir,
   leadPane: "lead:p1",
   hooks: { leadAlert: ["alert", "{text}"] },
