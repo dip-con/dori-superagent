@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 
 import { AGENT_SESSION_KINDS, type SessionRef } from "../../../../src/runtime/types.ts";
+import { paneRef } from "./pane-ref.ts";
 import { type ChosenRuntimes, type Runner, runtimesFor } from "./run.ts";
 
 export type Proc = { readonly pid: number; readonly ppid: number; readonly cmd: string };
@@ -15,6 +16,7 @@ const AGENT = /senpi\/dist\/bundle\/cli\.js|(^|\/)omo(\s|$)/;
 const ENV_ID = /(?:^|\s)PI_SESSION_ID=([0-9a-f-]{36})(?:\s|$)/;
 const SESSION_FILE = /^(\d{4}-\d\d-\d\dT\d\d)-(\d\d)-(\d\d)-(\d{3})Z_([0-9a-f-]{36})\.jsonl$/;
 const START_WINDOW_MS = 180_000;
+const SESSION_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
 
 export const PS_ARGV = ["ps", "-A", "-o", "pid=,ppid=,command="] as const;
 
@@ -114,11 +116,13 @@ const rootPidOf = async (ref: SessionRef, deps: SessionDeps): Promise<number> =>
 };
 
 export const resolveSession = async (
-  ref: SessionRef,
+  session: SessionRef | string,
   cwd: string,
   table: readonly Proc[],
   deps: SessionDeps,
 ): Promise<SessionHit> => {
+  // ~/.omocat/sess.ts passes its pane string (`hc:<name>`, `w1:p3`); a string naming no runtime is a herdr pane.
+  const ref = typeof session === "string" ? (paneRef(session) ?? { runtime: "herdr", id: session }) : session;
   // An agent session's ref is its omo session id: no process to search.
   if (AGENT_SESSION_KINDS.has(ref.runtime)) return { id: ref.id, via: "runtime" };
   const rootPid = await rootPidOf(ref, deps);
@@ -128,7 +132,9 @@ export const resolveSession = async (
   if (!agent) return { id: "", via: "none" };
   const argv = agent.cmd.split(/\s+/);
   const flagAt = argv.indexOf("--session");
-  const fromFlag = flagAt >= 0 ? (argv[flagAt + 1] ?? "") : "";
+  const flag = flagAt >= 0 ? (argv[flagAt + 1] ?? "") : "";
+  // The value may be a session file path, or end in shell syntax when the root is `zsh -lic 'omo --session <id>; ...'`.
+  const fromFlag = SESSION_UUID.exec(flag)?.[0] ?? flag;
   if (fromFlag) return { id: fromFlag, via: "argv", pid: agent.pid };
   for (const child of descendants(table, agent.pid).slice(0, 40)) {
     const env = await deps.run(["ps", "eww", "-o", "command=", "-p", String(child.pid)]);

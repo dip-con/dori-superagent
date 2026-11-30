@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 
 import type { DoriConfig } from "./config.ts";
+import { paneRef } from "./pane-ref.ts";
 import type { Lane } from "./registry.ts";
 
 // The footer names this CLI by path: a bare `dori` can resolve to the root harness, whose `report` accepts unknown
@@ -36,14 +37,19 @@ export const originalBrief = (text: string): string => {
  * The argv a lane sends its [REPORT] line to the lead with, by the lead's runtime. A lane in an agent session (omo-host)
  * has no terminal id in its environment to tell it which runtime the lead's pane is on, so the footer names the command.
  */
-export const leadSendArgv = (kind: string | undefined, leadPane: string): readonly string[] | undefined =>
-  !leadPane
-    ? undefined
-    : kind === "hc"
-      ? ["hc", "send", leadPane, "--"]
-      : kind === "herdr"
-        ? ["herdr", "pane", "run", leadPane]
-        : undefined;
+export const leadSendArgv = (kind: string | undefined, leadPane: string): readonly string[] | undefined => {
+  if (!leadPane) return undefined;
+  const ref = paneRef(leadPane);
+  const target = ref?.id ?? leadPane;
+  switch (ref?.runtime ?? kind) {
+    case "hc":
+      return ["hc", "send", target, "--"];
+    case "herdr":
+      return ["herdr", "pane", "run", target];
+    default:
+      return undefined;
+  }
+};
 
 export const footer = (
   lane: Lane,

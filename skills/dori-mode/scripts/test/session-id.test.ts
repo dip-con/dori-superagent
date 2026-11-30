@@ -52,4 +52,13 @@ test("an agent run directly as the session's program is the root itself, found o
   const rts = runtimesFor({ runtime: "hc" }, {}, run);
   const hit = await resolveSession({ runtime: "hc", id: "t1" }, "/repo", table, { run, sessionsDir: "/s", rts });
   expect(hit).toEqual({ id: "01a0e129-23ce-7329-bbd1-fc0c1e7a6b8b", via: "argv", pid: 900 });
+  const wrapped = [
+    {
+      pid: 900,
+      ppid: 1,
+      cmd: "/bin/zsh -lic cd; /Users/x/.bun/bin/omo --session 01a0e129-23ce-7329-bbd1-fc0c1e7a6b8b; exec /bin/zsh -il",
+    },
+  ];
+  const viaShell = await resolveSession("hc:t1", "/repo", wrapped, { run, sessionsDir: "/s", rts });
+  expect(viaShell.id).toBe("01a0e129-23ce-7329-bbd1-fc0c1e7a6b8b");
 });

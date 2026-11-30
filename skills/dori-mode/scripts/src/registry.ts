@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { HerdrRuntime } from "../../../../src/runtime/herdr/index.ts";
 import type { SessionRef } from "../../../../src/runtime/types.ts";
 import { acquireKeyLock } from "./lane-lock.ts";
+import { paneRef } from "./pane-ref.ts";
 import type { BudgetLimits } from "./supervision-observe.ts";
 
 export const LANE_KEY = /^[a-z0-9][a-z0-9._-]{1,60}$/;
@@ -69,10 +70,16 @@ export type Lane = {
 const LEGACY_RUNTIME = new HerdrRuntime().kind;
 
 /** A record as read: an older one gains `sessionRef` from its `pane`/`tab`; a newer one keeps what it stored. */
-export const upgradeLane = (lane: Lane): Lane =>
-  lane.sessionRef || !lane.pane
-    ? lane
-    : { ...lane, sessionRef: { runtime: LEGACY_RUNTIME, id: lane.pane, ...(lane.tab ? { container: lane.tab } : {}) } };
+export const upgradeLane = (lane: Lane): Lane => {
+  if (lane.sessionRef || !lane.pane) return lane;
+  // ~/.omocat writes an hc lane as `hc:<name>`; only a pane naming no runtime is the legacy herdr reading.
+  const named = paneRef(lane.pane);
+  if (named && named.runtime !== LEGACY_RUNTIME) return { ...lane, sessionRef: named };
+  return {
+    ...lane,
+    sessionRef: { runtime: LEGACY_RUNTIME, id: named?.id ?? lane.pane, ...(lane.tab ? { container: lane.tab } : {}) },
+  };
+};
 
 /** The lane's session, whichever way the record was written (or built in memory). */
 export const sessionOf = (lane: Lane): SessionRef | undefined => upgradeLane(lane).sessionRef;

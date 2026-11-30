@@ -1,4 +1,5 @@
 import type { DoriConfig } from "./config.ts";
+import { namesSession } from "./pane-ref.ts";
 import { Registry } from "./registry.ts";
 import { type ChosenRuntimes, type Runner, runtimesFor } from "./run.ts";
 import { ALIVE_STATUSES, listWatched, readScreen } from "./sessions.ts";
@@ -25,12 +26,12 @@ export const deadPaneTick = async (
   rts: ChosenRuntimes = runtimesFor(config, process.env, run),
 ): Promise<string[]> => {
   const out: string[] = [];
-  const skip = new Set([config.leadPane, ...config.ignorePanes].filter(Boolean));
+  const skip = [config.leadPane, ...config.ignorePanes].filter(Boolean);
   const marked = (tail: string) => config.deadPanePatterns.some((p) => tail.includes(p.toLowerCase()));
   const lanes = await new Registry(config.stateDir).open();
   for (const session of await listWatched(rts, config.workspaces, lanes)) {
     const id = session.ref.id;
-    if (skip.has(id)) continue;
+    if (skip.some((pane) => namesSession(pane, session))) continue;
     if (session.status && ALIVE_STATUSES.has(session.status)) {
       state.unknown.delete(id);
       state.lastTail.delete(id);

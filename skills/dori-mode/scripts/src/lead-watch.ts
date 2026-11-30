@@ -5,6 +5,7 @@ import type { SessionRef } from "../../../../src/runtime/types.ts";
 import { unacked } from "./obligations.ts";
 import { type DoriConfig, fill } from "./config.ts";
 import { type ChosenRuntimes, type Clock, type Runner, runtimesOf } from "./run.ts";
+import { paneRef } from "./pane-ref.ts";
 import { findSessionFile, procTable, readSessionTail, resolveSession } from "./session-id.ts";
 import { readScreen } from "./sessions.ts";
 
@@ -72,7 +73,9 @@ export type LeadWatchDeps = {
 
 /** The lead's session: `leadPane` on the lead's runtime (`leadRuntime`, else the default), as `dori boot` reads it. */
 const leadRef = (deps: LeadWatchDeps): SessionRef | undefined =>
-  deps.config.leadPane ? { runtime: runtimesOf(deps).lead.kind, id: deps.config.leadPane } : undefined;
+  deps.config.leadPane
+    ? (paneRef(deps.config.leadPane) ?? { runtime: runtimesOf(deps).lead.kind, id: deps.config.leadPane })
+    : undefined;
 
 export const leadSessionFile = async (deps: LeadWatchDeps): Promise<string | undefined> => {
   const { config, run } = deps;
